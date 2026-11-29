@@ -216,3 +216,50 @@ export function decryptAttachmentBuffer(ciphertextBuffer, { iv, authTag, wrapped
     dek.fill(0);
     return plaintext;
 }
+
+/**
+ * Creates a wrapped DEK for multi-chunk conference video recording.
+ */
+export function createRecordingEnvelopeKey() {
+    const kek = getKek();
+    const dek = crypto.randomBytes(DEK_LENGTH);
+    const wrappedDek = wrapDek(dek, kek);
+    dek.fill(0);
+    return { wrappedDek, kekVersion: 1 };
+}
+
+/**
+ * Encrypts one recording chunk with the recording's DEK, bound to workspace, recording, and chunk index via AAD.
+ */
+export function encryptRecordingChunkWithDek(plaintextBuffer, { wrappedDek, workspaceId, recordingId, chunkIndex }) {
+    const kek = getKek();
+    const dek = unwrapDek(wrappedDek, kek);
+    const iv = crypto.randomBytes(IV_LENGTH);
+    const cipher = crypto.createCipheriv(ALGORITHM, dek, iv);
+    cipher.setAAD(Buffer.from(`rec:${workspaceId}|id:${recordingId}|chunk:${chunkIndex}`, "utf8"));
+    const ciphertext = Buffer.concat([cipher.update(plaintextBuffer), cipher.final()]);
+    const authTag = cipher.getAuthTag();
+    dek.fill(0);
+    return {
+        ciphertext,
+        iv: iv.toString("base64"),
+        authTag: authTag.toString("base64"),
+    };
+}
+
+/**
+ * Decrypts one recording chunk previously encrypted with encryptRecordingChunkWithDek.
+ */
+export function decryptRecordingChunkWithDek(
+    ciphertextBuffer,
+    { wrappedDek, iv, authTag, workspaceId, recordingId, chunkIndex }
+) {
+    const kek = getKek();
+    const dek = unwrapDek(wrappedDek, kek);
+    const decipher = crypto.createDecipheriv(ALGORITHM, dek, Buffer.from(iv, "base64"));
+    decipher.setAAD(Buffer.from(`rec:${workspaceId}|id:${recordingId}|chunk:${chunkIndex}`, "utf8"));
+    decipher.setAuthTag(Buffer.from(authTag, "base64"));
+    const plaintext = Buffer.concat([decipher.update(ciphertextBuffer), decipher.final()]);
+    dek.fill(0);
+    return plaintext;
+}

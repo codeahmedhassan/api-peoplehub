@@ -188,9 +188,17 @@ export const sessionController = asyncHandler(async (req, res) => {
     if (accessToken) {
         try {
             const payload = verifyAccessToken(accessToken);
-            const user = await getSessionUser(payload.sub);
+            const { getOrLoadTtl } = await import("../../utils/ttlCache.js");
+            const cachedSession = await getOrLoadTtl(`session:${payload.sub}:${payload.ver ?? 0}`, 6000, async () => {
+                const user = await getSessionUser(payload.sub);
+                if (!user || (payload.ver ?? 0) !== (user.tokenVersion ?? 0)) {
+                    return { revoked: true };
+                }
+                const enriched = await enrichUserWithWorkspace(user);
+                return { revoked: false, user: enriched };
+            });
 
-            if (!user || (payload.ver ?? 0) !== (user.tokenVersion ?? 0)) {
+            if (!cachedSession || cachedSession.revoked) {
                 clearAuthCookies(res);
                 return res.status(200).json(
                     new ApiResponse(
@@ -201,11 +209,10 @@ export const sessionController = asyncHandler(async (req, res) => {
                 );
             }
 
-            const enriched = await enrichUserWithWorkspace(user);
             return res.status(200).json(
                 new ApiResponse(
                     200,
-                    { authenticated: true, user: enriched },
+                    { authenticated: true, user: cachedSession.user },
                     "Session active"
                 )
             );

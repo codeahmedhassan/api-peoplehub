@@ -11,6 +11,35 @@ const conversationSchema = new Schema(
             required: true,
             index: true,
         },
+        type: {
+            type: String,
+            enum: ["direct", "group"],
+            default: "direct",
+            index: true,
+        },
+        name: {
+            type: String,
+            trim: true,
+            default: "",
+            maxlength: 100,
+        },
+        description: {
+            type: String,
+            trim: true,
+            default: "",
+            maxlength: 300,
+        },
+        admins: [
+            {
+                type: Schema.Types.ObjectId,
+                ref: "User",
+            },
+        ],
+        activeConference: {
+            type: Schema.Types.ObjectId,
+            ref: "Conference",
+            default: null,
+        },
         participants: [
             {
                 type: Schema.Types.ObjectId,

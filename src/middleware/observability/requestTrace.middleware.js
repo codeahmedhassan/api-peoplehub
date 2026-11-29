@@ -2,6 +2,7 @@ import crypto from "crypto";
 import { apmService } from "../../services/observability/apm.service.js";
 import { logger } from "../../services/observability/structuredLogger.service.js";
 import { runWithRequestContext } from "../../utils/requestContext.js";
+import { clearTtlByPrefixes } from "../../utils/ttlCache.js";
 
 /**
  * Normalizes route path by replacing Mongo ObjectIDs, UUIDs, and numeric IDs with placeholders.
@@ -60,6 +61,13 @@ export function requestTraceMiddleware(req, res, next) {
             // Fail silently
         }
     });
+
+    if (req.method && !["GET", "HEAD", "OPTIONS"].includes(req.method.toUpperCase())) {
+        // Clear short-lived read caches after mutating requests finish so changes reflect immediately
+        res.on("finish", () => {
+            clearTtlByPrefixes(["revoked:", "session:", "hasHR:", "ws_me:"]);
+        });
+    }
 
     runWithRequestContext(() => next());
 }

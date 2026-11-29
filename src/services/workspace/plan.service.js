@@ -27,12 +27,17 @@ export const PLAN_CONFIGS = {
         maxEmployees: 20,
         maxDevices: 2,
         maxChatMembersPerUser: 2,
+        maxGroupChatMembers: 0,
+        maxMeetingParticipants: 0,
         maxFileSizeBytes: 5 * MB,
         maxSalaryComponents: 7,
         features: {
             advancedReports: false,
             advancedEmails: false,
             chatAttachments: false,
+            groupChat: false,
+            videoConferencing: false,
+            meetingRecording: false,
             auditLogs: false,
         },
     },
@@ -46,12 +51,17 @@ export const PLAN_CONFIGS = {
         maxEmployees: 50,
         maxDevices: 4,
         maxChatMembersPerUser: 15,
+        maxGroupChatMembers: 15,
+        maxMeetingParticipants: 5,
         maxFileSizeBytes: 10 * MB,
         maxSalaryComponents: 15,
         features: {
             advancedReports: true,
             advancedEmails: true,
             chatAttachments: true,
+            groupChat: true,
+            videoConferencing: true,
+            meetingRecording: false, // Reserved for Paid Pro ($49) and Business Scale ($119)
             auditLogs: false, // Reserved for Paid Pro ($49) and Business Scale ($119)
         },
     },
@@ -65,12 +75,17 @@ export const PLAN_CONFIGS = {
         maxEmployees: 150,
         maxDevices: 10,
         maxChatMembersPerUser: 100,
+        maxGroupChatMembers: 50,
+        maxMeetingParticipants: 15,
         maxFileSizeBytes: 15 * MB,
         maxSalaryComponents: null,
         features: {
             advancedReports: true,
             advancedEmails: true,
             chatAttachments: true,
+            groupChat: true,
+            videoConferencing: true,
+            meetingRecording: true,
             auditLogs: true,
         },
     },
@@ -84,12 +99,17 @@ export const PLAN_CONFIGS = {
         maxEmployees: 500,
         maxDevices: 30,
         maxChatMembersPerUser: 500,
+        maxGroupChatMembers: 250,
+        maxMeetingParticipants: 50,
         maxFileSizeBytes: 25 * MB,
         maxSalaryComponents: null,
         features: {
             advancedReports: true,
             advancedEmails: true,
             chatAttachments: true,
+            groupChat: true,
+            videoConferencing: true,
+            meetingRecording: true,
             auditLogs: true,
         },
     },
@@ -215,11 +235,23 @@ export async function getWorkspaceStorageDetails(workspaceId, { persist = true }
         // ChatMessage attachments fallback
     }
 
-    const s3Bytes = empDocsBytes + chatVoiceBytes + chatAttachmentBytes;
+    let conferenceRecordingBytes = 0;
+    try {
+        const recAgg = await db.collection("conferencerecordings").aggregate([
+            { $match: { workspace: { $in: [wsObjectId, wsIdStr] } } },
+            { $group: { _id: null, totalBytes: { $sum: { $ifNull: ["$fileSize", 0] } } } },
+        ]).toArray();
+        conferenceRecordingBytes = recAgg[0]?.totalBytes || 0;
+    } catch {
+        // Ignore if conferencerecordings collection does not exist yet
+    }
+
+    const s3Bytes = empDocsBytes + chatVoiceBytes + chatAttachmentBytes + conferenceRecordingBytes;
     const s3Breakdown = {
         employeeDocuments: empDocsBytes,
         chatVoice: chatVoiceBytes,
         chatAttachments: chatAttachmentBytes,
+        conferenceRecordings: conferenceRecordingBytes,
     };
 
     const totalBytes = databaseBytes + s3Bytes;
@@ -293,12 +325,13 @@ export async function getWorkspacePlanUsage(workspaceId) {
     const storageLimitBytes = config.storageLimitBytes;
 
     const storageUsedBytes = storageDetails.totalBytes;
+    const reservedBytes = typeof workspace.storageUsage?.reservedBytes === "number" ? workspace.storageUsage.reservedBytes : 0;
     const databaseBytes = storageDetails.databaseBytes;
     const s3Bytes = storageDetails.s3Bytes;
 
     const isEmployeeLimitReached = employeeCount >= maxEmployees;
     const isDeviceLimitReached = deviceCount >= maxDevices;
-    const isStorageLimitReached = storageUsedBytes >= storageLimitBytes;
+    const isStorageLimitReached = storageUsedBytes + reservedBytes >= storageLimitBytes;
 
     const rawStoragePercent = storageLimitBytes ? (storageUsedBytes / storageLimitBytes) * 100 : 0;
     const storagePercent = Math.min(100, Math.round(rawStoragePercent * 100) / 100);
@@ -317,14 +350,17 @@ export async function getWorkspacePlanUsage(workspaceId) {
         maxDevices,
         isDeviceLimitReached,
         storageUsedBytes,
+        reservedBytes,
         databaseBytes,
         s3Bytes,
         storageLimitBytes,
-        storageRemainingBytes: Math.max(0, storageLimitBytes - storageUsedBytes),
+        storageRemainingBytes: Math.max(0, storageLimitBytes - (storageUsedBytes + reservedBytes)),
         isStorageLimitReached,
         storagePercent,
         storageBreakdown: storageDetails.breakdown,
         maxChatMembersPerUser: config.maxChatMembersPerUser,
+        maxGroupChatMembers: config.maxGroupChatMembers,
+        maxMeetingParticipants: config.maxMeetingParticipants,
         maxFileSizeBytes: config.maxFileSizeBytes,
         maxSalaryComponents: config.maxSalaryComponents,
         upgradedAt: workspace.subscription?.upgradedAt || null,
@@ -336,6 +372,9 @@ export async function getWorkspacePlanUsage(workspaceId) {
             unlimitedStorage: false,
             unlimitedChatMembers: false,
             chatAttachments: config.features.chatAttachments,
+            groupChat: config.features.groupChat,
+            videoConferencing: config.features.videoConferencing,
+            meetingRecording: config.features.meetingRecording,
             auditLogs: config.features.auditLogs,
         },
     };
@@ -378,13 +417,169 @@ export async function assertDeviceQuota(workspaceId) {
 }
 
 /**
- * Enforces both per-file upload size limit AND combined DB+S3 storage cap for ALL tiers
+ * Ensures workspace.storageUsage.totalBytesUsed has an initial baseline before atomic updates.
+ * Re-uses cached counter afterwards for O(1) sub-5ms storage checks & atomic reservations.
+ */
+async function ensureStorageBaseline(workspaceId) {
+    const ws = await Workspace.findById(workspaceId)
+        .select("subscription storageUsage.lastCalculatedAt storageUsage.totalBytesUsed storageUsage.reservedBytes")
+        .lean();
+    if (!ws) throw ApiError.notFound("Workspace not found");
+
+    const config = resolvePlanConfig(ws.subscription);
+    if (!ws.storageUsage?.lastCalculatedAt) {
+        await getWorkspaceStorageDetails(workspaceId, { persist: true });
+    }
+    return { ws, config };
+}
+
+/**
+ * Atomically reserves incomingBytes against the workspace storage cap using a single-document
+ * MongoDB conditional write (`findOneAndUpdate` with `$expr`).
+ *
+ * Guarantees strict mutual exclusion: if 10MB remains and two users simultaneously upload 10MB,
+ * MongoDB serializes the write lock — the first wins the 10MB reservation, the second receives
+ * null and immediately fails with STORAGE_LIMIT_REACHED without touching S3.
+ */
+export async function reserveStorageBytes(
+    workspaceId,
+    incomingBytes = 0,
+    { files = null, enforceFileSizeLimit = true } = {}
+) {
+    const { config } = await ensureStorageBaseline(workspaceId);
+    const bytesToReserve = Math.max(0, Math.round(Number(incomingBytes) || 0));
+
+    if (enforceFileSizeLimit) {
+        if (Array.isArray(files) && files.length > 0) {
+            for (const f of files) {
+                const size = Number(f?.size || f?.fileSize || f?.buffer?.length || 0);
+                if (size > config.maxFileSizeBytes) {
+                    throw ApiError.badRequest(
+                        `File exceeds the ${formatLimitBytesLabel(config.maxFileSizeBytes)} per-file limit on the ${config.planName}.`
+                    );
+                }
+            }
+        } else if (bytesToReserve > config.maxFileSizeBytes) {
+            throw ApiError.badRequest(
+                `File exceeds the ${formatLimitBytesLabel(config.maxFileSizeBytes)} per-file limit on the ${config.planName}.`
+            );
+        }
+    }
+
+    const wsObjectId = new mongoose.Types.ObjectId(workspaceId);
+    if (bytesToReserve === 0) {
+        const latest = await Workspace.findById(wsObjectId).select("storageUsage").lean();
+        const used = (latest?.storageUsage?.totalBytesUsed || 0) + (latest?.storageUsage?.reservedBytes || 0);
+        return {
+            reservedBytes: 0,
+            storageLimitBytes: config.storageLimitBytes,
+            remainingBytes: Math.max(0, config.storageLimitBytes - used),
+            config,
+        };
+    }
+
+    const updated = await Workspace.findOneAndUpdate(
+        {
+            _id: wsObjectId,
+            $expr: {
+                $lte: [
+                    {
+                        $add: [
+                            { $ifNull: ["$storageUsage.totalBytesUsed", 0] },
+                            { $ifNull: ["$storageUsage.reservedBytes", 0] },
+                            bytesToReserve,
+                        ],
+                    },
+                    config.storageLimitBytes,
+                ],
+            },
+        },
+        {
+            $inc: { "storageUsage.reservedBytes": bytesToReserve },
+            $set: { "storageUsage.lastReservedAt": new Date() },
+        },
+        { new: true, projection: { storageUsage: 1 } }
+    ).lean();
+
+    if (!updated) {
+        throw ApiError.forbidden(
+            `Your organization has reached the ${formatLimitBytesLabel(config.storageLimitBytes)} combined storage limit on the ${config.planName}. Upgrade your plan or remove unused files to continue uploading.`,
+            "STORAGE_LIMIT_REACHED"
+        );
+    }
+
+    const usedAfter =
+        (updated.storageUsage?.totalBytesUsed || 0) + (updated.storageUsage?.reservedBytes || 0);
+    return {
+        reservedBytes: bytesToReserve,
+        storageLimitBytes: config.storageLimitBytes,
+        remainingBytes: Math.max(0, config.storageLimitBytes - usedAfter),
+        config,
+    };
+}
+
+/**
+ * Atomically converts a temporary upload reservation into committed S3/DB storage usage.
+ */
+export async function commitStorageReservation(
+    workspaceId,
+    { reservedBytes = 0, s3BytesDelta = 0, dbBytesDelta = 0 } = {}
+) {
+    const wsObjectId = new mongoose.Types.ObjectId(workspaceId);
+    const resDelta = Math.max(0, Math.round(Number(reservedBytes) || 0));
+    const s3Delta = Math.round(Number(s3BytesDelta) || 0);
+    const dbDelta = Math.round(Number(dbBytesDelta) || 0);
+
+    await Workspace.updateOne(
+        { _id: wsObjectId },
+        [
+            {
+                $set: {
+                    "storageUsage.reservedBytes": {
+                        $max: [0, { $subtract: [{ $ifNull: ["$storageUsage.reservedBytes", 0] }, resDelta] }],
+                    },
+                    "storageUsage.s3BytesUsed": {
+                        $max: [0, { $add: [{ $ifNull: ["$storageUsage.s3BytesUsed", 0] }, s3Delta] }],
+                    },
+                    "storageUsage.databaseBytesUsed": {
+                        $max: [0, { $add: [{ $ifNull: ["$storageUsage.databaseBytesUsed", 0] }, dbDelta] }],
+                    },
+                    "storageUsage.totalBytesUsed": {
+                        $max: [0, { $add: [{ $ifNull: ["$storageUsage.totalBytesUsed", 0] }, s3Delta + dbDelta] }],
+                    },
+                },
+            },
+        ]
+    );
+}
+
+/**
+ * Releases an uncommitted storage reservation (e.g. if an S3 upload failed or was aborted).
+ */
+export async function releaseStorageReservation(workspaceId, reservedBytes = 0) {
+    const resDelta = Math.max(0, Math.round(Number(reservedBytes) || 0));
+    if (resDelta <= 0) return;
+    await commitStorageReservation(workspaceId, { reservedBytes: resDelta, s3BytesDelta: 0, dbBytesDelta: 0 });
+}
+
+/**
+ * Reclaims S3 bytes immediately in real time when a document, media file, or recording is deleted.
+ */
+export async function decrementWorkspaceS3Storage(workspaceId, deletedBytes = 0) {
+    const delta = Math.max(0, Math.round(Number(deletedBytes) || 0));
+    if (delta <= 0) return;
+    await commitStorageReservation(workspaceId, {
+        reservedBytes: 0,
+        s3BytesDelta: -delta,
+        dbBytesDelta: 0,
+    });
+}
+
+/**
+ * Fast real-time storage check (uses atomic counter without full DB table scans).
  */
 export async function assertStorageQuota(workspaceId, incomingBytes = 0, files = null) {
-    const workspace = await Workspace.findById(workspaceId).select("subscription").lean();
-    if (!workspace) throw ApiError.notFound("Workspace not found");
-
-    const config = resolvePlanConfig(workspace.subscription);
+    const { ws, config } = await ensureStorageBaseline(workspaceId);
 
     if (Array.isArray(files) && files.length > 0) {
         for (const f of files) {
@@ -401,13 +596,30 @@ export async function assertStorageQuota(workspaceId, incomingBytes = 0, files =
         );
     }
 
-    const currentUsage = await calculateWorkspaceStorageBytes(workspaceId);
-    if (currentUsage + incomingBytes > config.storageLimitBytes) {
+    const used = (ws.storageUsage?.totalBytesUsed || 0) + (ws.storageUsage?.reservedBytes || 0);
+    if (used + incomingBytes > config.storageLimitBytes) {
         throw ApiError.forbidden(
             `Your organization has reached the ${formatLimitBytesLabel(config.storageLimitBytes)} combined storage limit on the ${config.planName}. Upgrade your plan or remove unused files to continue uploading.`,
             "STORAGE_LIMIT_REACHED"
         );
     }
+}
+
+/**
+ * Enforces Meeting Video Recording availability (Paid Pro $49 & Business Scale $119 only).
+ */
+export async function assertMeetingRecordingAllowed(workspaceId) {
+    const workspace = await Workspace.findById(workspaceId).select("subscription storageUsage").lean();
+    if (!workspace) throw ApiError.notFound("Workspace not found");
+
+    const config = resolvePlanConfig(workspace.subscription);
+    if (!config.features.meetingRecording) {
+        throw ApiError.forbidden(
+            `Meeting video recording is available exclusively on the Paid Pro ($49/mo) and Business Scale ($119/mo) plans. Upgrade your workspace plan to record and archive meetings.`,
+            "PLAN_UPGRADE_REQUIRED"
+        );
+    }
+    return config;
 }
 
 /**
@@ -421,6 +633,7 @@ export async function assertChatQuota(workspaceId, userId, recipientId) {
 
     const existing = await Conversation.findOne({
         workspace: workspaceId,
+        type: { $ne: "group" },
         participants: { $all: [userId, recipientId], $size: 2 },
     }).select("_id").lean();
 
@@ -430,6 +643,7 @@ export async function assertChatQuota(workspaceId, userId, recipientId) {
 
     const senderConvCount = await Conversation.countDocuments({
         workspace: workspaceId,
+        type: { $ne: "group" },
         participants: userId,
     });
 
@@ -442,6 +656,7 @@ export async function assertChatQuota(workspaceId, userId, recipientId) {
 
     const recipientConvCount = await Conversation.countDocuments({
         workspace: workspaceId,
+        type: { $ne: "group" },
         participants: recipientId,
     });
 
@@ -451,6 +666,56 @@ export async function assertChatQuota(workspaceId, userId, recipientId) {
             "CHAT_MEMBER_LIMIT_REACHED"
         );
     }
+}
+
+/**
+ * Enforces Group Chat creation and participant count limits per plan.
+ */
+export async function assertGroupChatAllowed(workspaceId, memberCount = 2) {
+    const workspace = await Workspace.findById(workspaceId).select("subscription").lean();
+    if (!workspace) throw ApiError.notFound("Workspace not found");
+
+    const config = resolvePlanConfig(workspace.subscription);
+    if (!config.features.groupChat) {
+        throw ApiError.forbidden(
+            `Group Chats are available starting on the Growth Plan ($19/mo, up to 15 members/group) and higher. Upgrade your workspace plan to create team group chats.`,
+            "PLAN_UPGRADE_REQUIRED"
+        );
+    }
+
+    if (memberCount > config.maxGroupChatMembers) {
+        throw ApiError.forbidden(
+            `Your ${config.planName} supports up to ${config.maxGroupChatMembers} members per group chat (requested ${memberCount}). Upgrade your plan for larger channels.`,
+            "PLAN_UPGRADE_REQUIRED"
+        );
+    }
+
+    return config;
+}
+
+/**
+ * Enforces Video Conferencing availability and concurrent participant cap per plan.
+ */
+export async function assertVideoConferencingAllowed(workspaceId, targetParticipants = 1) {
+    const workspace = await Workspace.findById(workspaceId).select("subscription").lean();
+    if (!workspace) throw ApiError.notFound("Workspace not found");
+
+    const config = resolvePlanConfig(workspace.subscription);
+    if (!config.features.videoConferencing) {
+        throw ApiError.forbidden(
+            `Video Conferencing is available starting on the Growth Plan ($19/mo, up to 5 concurrent participants), Paid Pro ($49/mo, up to 15), and Business Scale ($119/mo, up to 50). Upgrade to unlock HD video meetings.`,
+            "PLAN_UPGRADE_REQUIRED"
+        );
+    }
+
+    if (targetParticipants > config.maxMeetingParticipants) {
+        throw ApiError.forbidden(
+            `Your ${config.planName} supports up to ${config.maxMeetingParticipants} concurrent meeting participants. Upgrade to Paid Pro ($49/mo) or Business Scale ($119/mo) for larger conferences.`,
+            "MEETING_CAPACITY_REACHED"
+        );
+    }
+
+    return config;
 }
 
 export async function isAdvancedEmailAllowed(workspaceId) {

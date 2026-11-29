@@ -6,6 +6,8 @@ import {
     getEligibleContacts,
     verifyEmployeeForHrChat,
     startOrGetConversation,
+    createGroupConversation,
+    updateGroupConversation,
     getUserConversations,
     getConversationMessages,
     sendMessage,
@@ -40,6 +42,16 @@ export const startConversationController = asyncHandler(async (req, res) => {
     const { recipientId, employeeWorkEmail } = req.body;
     const result = await startOrGetConversation(req.userId, { recipientId, employeeWorkEmail });
     return res.status(200).json(new ApiResponse(200, result, "Conversation ready"));
+});
+
+export const createGroupConversationController = asyncHandler(async (req, res) => {
+    const result = await createGroupConversation(req.userId, req.body);
+    return res.status(201).json(new ApiResponse(201, result, "Group chat created"));
+});
+
+export const updateGroupConversationController = asyncHandler(async (req, res) => {
+    const result = await updateGroupConversation(req.userId, req.params.id, req.body);
+    return res.status(200).json(new ApiResponse(200, result, "Group chat updated"));
 });
 
 export const getMessagesController = asyncHandler(async (req, res) => {

@@ -60,3 +60,21 @@ export function verifyRefreshToken(token) {
     if (decoded.typ !== "refresh") throw new Error("Wrong token type");
     return decoded;
 }
+
+export function createWsToken(userId, workspaceId) {
+    return jwt.sign(
+        {
+            sub: userId.toString(),
+            ws: workspaceId ? workspaceId.toString() : null,
+            typ: "ws_rtc",
+        },
+        env.jwt.accessSecret,
+        { expiresIn: "12h" }
+    );
+}
+
+export function verifyWsToken(token) {
+    const decoded = jwt.verify(token, env.jwt.accessSecret, { algorithms: ["HS256"] });
+    if (decoded.typ !== "ws_rtc") throw new Error("Wrong token type");
+    return decoded;
+}

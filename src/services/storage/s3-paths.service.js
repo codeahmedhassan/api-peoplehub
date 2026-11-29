@@ -106,6 +106,14 @@ export function getOrganizationDocumentPath(organizationId, filename) {
 }
 
 /**
+ * CONFERENCE RECORDING CHUNKS
+ * Stored under the IAM-authorized `employees/` namespace.
+ */
+export function getConferenceRecordingChunkPath(workspaceId, roomCode, recordingId, chunkIndex) {
+    return `employees/${cleanSegment(workspaceId)}/conferences/${cleanSegment(roomCode)}/recordings/${cleanSegment(recordingId)}/chunk-${chunkIndex}.enc`;
+}
+
+/**
  * Parse an S3 key into structured tree components
  */
 export function parseS3Key(s3Key) {

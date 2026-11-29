@@ -103,15 +103,26 @@ export async function getSessionUser(userId) {
     return user || null;
 }
 
+import { getOrLoadTtl } from "../../utils/ttlCache.js";
+
 export async function assertUserWorkspaceNotRevoked(userOrId) {
     const userId = typeof userOrId === "string" ? userOrId : userOrId?._id;
     if (!userId) return;
-    const { getWorkspaceForUser } = await import("../workspace/workspace.service.js");
-    const ws = await getWorkspaceForUser(userId);
-    if (ws?.accessRevoked) {
-        const reasonText = ws.accessRevokedReason ? ` (${ws.accessRevokedReason})` : "";
+    const wsState = await getOrLoadTtl(`revoked:${userId.toString()}`, 8000, async () => {
+        const { getWorkspaceForUser } = await import("../workspace/workspace.service.js");
+        const ws = await getWorkspaceForUser(userId);
+        return ws
+            ? {
+                  accessRevoked: Boolean(ws.accessRevoked),
+                  accessRevokedReason: ws.accessRevokedReason || "",
+                  companyName: ws.companyName || "your workspace",
+              }
+            : null;
+    });
+    if (wsState?.accessRevoked) {
+        const reasonText = wsState.accessRevokedReason ? ` (${wsState.accessRevokedReason})` : "";
         const err = ApiError.forbidden(
-            `Organization access for "${ws.companyName || "your workspace"}" has been temporarily suspended pending subscription payment resolution. All your records remain safely intact. Contact CorpiLance Billing (+92 344 5959967 / corpilance.org@gmail.com) to restore access.${reasonText}`
+            `Organization access for "${wsState.companyName}" has been temporarily suspended pending subscription payment resolution. All your records remain safely intact. Contact CorpiLance Billing (+92 344 5959967 / corpilance.org@gmail.com) to restore access.${reasonText}`
         );
         err.code = "WORKSPACE_ACCESS_REVOKED";
         throw err;

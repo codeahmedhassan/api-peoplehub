@@ -36,61 +36,72 @@ export const setupWorkspaceController = asyncHandler(async (req, res) => {
 });
 
 export const getMyWorkspaceController = asyncHandler(async (req, res) => {
-    const workspace = await getWorkspaceForUser(req.userId);
-    const user = await User.findById(req.userId).lean();
-    const isOwner = Boolean(
-        workspace && workspace.owner && workspace.owner.toString() === req.userId.toString()
-    );
-    const isCallerCeo = Boolean(
-        isOwner || user?.role === "Founder / CEO" || user?.role === "Administrator"
-    );
+    const { getOrLoadTtl } = await import("../../utils/ttlCache.js");
+    const payload = await getOrLoadTtl(`ws_me:${req.userId}`, 6000, async () => {
+        const [workspace, user] = await Promise.all([
+            getWorkspaceForUser(req.userId),
+            User.findById(req.userId).select("-activeSessions -notificationPreferences -legalAcceptance").lean(),
+        ]);
 
-    let hasHR = false;
-    let canManageAsCEO = false;
-    let linkedEmployee = null;
-    if (workspace) {
-        hasHR = await checkWorkspaceHasHR(workspace._id, workspace.owner);
-        // Only the actual CEO / Owner has canManageAsCEO
-        canManageAsCEO = isCallerCeo && (!hasHR || (workspace.ceoFullControlWithHr !== undefined ? Boolean(workspace.ceoFullControlWithHr) : true));
-        if (user) {
+        const isOwner = Boolean(
+            workspace && workspace.owner && workspace.owner.toString() === req.userId.toString()
+        );
+        const isCallerCeo = Boolean(
+            isOwner || user?.role === "Founder / CEO" || user?.role === "Administrator"
+        );
+
+        let hasHR = false;
+        let canManageAsCEO = false;
+        let linkedEmployee = null;
+        if (workspace) {
             const { Employee } = await import("../../model/employee/employee.model.js");
-            linkedEmployee = await Employee.findOne({
-                workspace: workspace._id,
-                $or: [
-                    { linkedUser: user._id },
-                    { loginEmail: user.email?.toLowerCase() },
-                    { personalEmail: user.email?.toLowerCase() },
-                ],
-            }).select("designation department systemRole permissions").lean();
+            const [hrDetected, emp] = await Promise.all([
+                getOrLoadTtl(`hasHR:${workspace._id}`, 30000, () => checkWorkspaceHasHR(workspace._id, workspace.owner)),
+                user
+                    ? Employee.findOne({
+                          workspace: workspace._id,
+                          $or: [
+                              { linkedUser: user._id },
+                              { loginEmail: user.email?.toLowerCase() },
+                              { personalEmail: user.email?.toLowerCase() },
+                          ],
+                      }).select("designation department systemRole permissions").lean()
+                    : Promise.resolve(null),
+            ]);
+            hasHR = hrDetected;
+            linkedEmployee = emp;
+            canManageAsCEO = isCallerCeo && (!hasHR || (workspace.ceoFullControlWithHr !== undefined ? Boolean(workspace.ceoFullControlWithHr) : true));
         }
-    }
 
-    const isHR = !isCallerCeo && Boolean(
-        user?.role === "HR" ||
-        user?.systemRole === "HR" ||
-        linkedEmployee?.systemRole === "HR" ||
-        /hr|human resource/i.test(linkedEmployee?.designation || "") ||
-        /hr|human resource/i.test(linkedEmployee?.department || "")
-    );
+        const isHR = !isCallerCeo && Boolean(
+            user?.role === "HR" ||
+            user?.systemRole === "HR" ||
+            linkedEmployee?.systemRole === "HR" ||
+            /hr|human resource/i.test(linkedEmployee?.designation || "") ||
+            /hr|human resource/i.test(linkedEmployee?.department || "")
+        );
+
+        return {
+            workspace: workspace ? workspace.toSafeJSON() : null,
+            isOwner,
+            isFounder: isCallerCeo,
+            isCEO: isCallerCeo,
+            isHR,
+            hasHR,
+            canManageAsCEO,
+            userRole: user?.role,
+            userSystemRole: linkedEmployee?.systemRole || user?.systemRole,
+            userDesignation: linkedEmployee?.designation || "",
+            userDepartment: linkedEmployee?.department || "",
+            userPermissions: linkedEmployee?.permissions || user?.permissions || {},
+        };
+    });
 
     return res.status(200).json(
         new ApiResponse(
             200,
-            {
-                workspace: workspace ? workspace.toSafeJSON() : null,
-                isOwner,
-                isFounder: isCallerCeo,
-                isCEO: isCallerCeo,
-                isHR,
-                hasHR,
-                canManageAsCEO,
-                userRole: user?.role,
-                userSystemRole: linkedEmployee?.systemRole || user?.systemRole,
-                userDesignation: linkedEmployee?.designation || "",
-                userDepartment: linkedEmployee?.department || "",
-                userPermissions: linkedEmployee?.permissions || user?.permissions || {},
-            },
-            workspace ? "Workspace loaded" : "No workspace yet"
+            payload,
+            payload.workspace ? "Workspace loaded" : "No workspace yet"
         )
     );
 });

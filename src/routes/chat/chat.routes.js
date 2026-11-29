@@ -7,6 +7,8 @@ import {
     verifyEmployeeForHrController,
     getConversationsController,
     startConversationController,
+    createGroupConversationController,
+    updateGroupConversationController,
     getMessagesController,
     sendMessageController,
     markReadController,
@@ -28,6 +30,8 @@ router.get("/contacts", getContactsController);
 router.post("/verify-employee", verifyEmployeeForHrController);
 router.get("/conversations", getConversationsController);
 router.post("/conversations", startConversationController);
+router.post("/conversations/group", createGroupConversationController);
+router.patch("/conversations/group/:id", updateGroupConversationController);
 router.get("/conversations/:id/messages", getMessagesController);
 router.post("/conversations/:id/messages", sendMessageController);
 router.post("/conversations/:id/read", markReadController);

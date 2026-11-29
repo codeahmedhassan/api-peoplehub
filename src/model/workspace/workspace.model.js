@@ -404,6 +404,14 @@ const workspaceSchema = new Schema(
                 type: Number,
                 default: 0,
             },
+            reservedBytes: {
+                type: Number,
+                default: 0,
+            },
+            lastReservedAt: {
+                type: Date,
+                default: null,
+            },
             lastCalculatedAt: {
                 type: Date,
                 default: null,
@@ -464,6 +472,7 @@ workspaceSchema.methods.toSafeJSON = function () {
             totalBytesUsed: typeof this.storageUsage?.totalBytesUsed === "number" ? this.storageUsage.totalBytesUsed : 0,
             databaseBytesUsed: typeof this.storageUsage?.databaseBytesUsed === "number" ? this.storageUsage.databaseBytesUsed : 0,
             s3BytesUsed: typeof this.storageUsage?.s3BytesUsed === "number" ? this.storageUsage.s3BytesUsed : 0,
+            reservedBytes: typeof this.storageUsage?.reservedBytes === "number" ? this.storageUsage.reservedBytes : 0,
             lastCalculatedAt: this.storageUsage?.lastCalculatedAt || null,
             breakdown: this.storageUsage?.breakdown || {},
         },

@@ -14,7 +14,15 @@ import { LeaveRequest } from "../../model/leave/leave.model.js";
 import { PerformanceAppraisal } from "../../model/performance/performanceAppraisal.model.js";
 import { ApiError } from "../../utils/ApiError.js";
 import { getDateInTimezone } from "../../utils/timezone.js";
-import { assertEmployeeQuota, assertStorageQuota, resolvePlanConfig } from "../workspace/plan.service.js";
+import {
+    assertEmployeeQuota,
+    assertStorageQuota,
+    reserveStorageBytes,
+    commitStorageReservation,
+    releaseStorageReservation,
+    decrementWorkspaceS3Storage,
+    resolvePlanConfig,
+} from "../workspace/plan.service.js";
 import { escapeRegex as escapeRegexSafe, sanitizeCsvCell } from "../../utils/security.js";
 import { encryptFile, decryptFile } from "../storage/document-crypto.service.js";
 import { uploadEncryptedBlob, deleteEncryptedBlob, getEncryptedBlob, getEmployeeDocumentPath } from "../storage/s3.service.js";
@@ -168,6 +176,9 @@ export function sanitizeAssignedPermissions(rawPermissions, { hasFullAccess = fa
     const planConfig = resolvePlanConfig(workspace?.subscription);
     if (!hasFullAccess || !planConfig.features?.auditLogs) {
         delete sanitized.auditLogs;
+    }
+    if (!planConfig.features?.videoConferencing) {
+        delete sanitized.conferences;
     }
     return sanitized;
 }
@@ -1320,6 +1331,8 @@ export async function createEmployee(userId, body, files = []) {
     // Encrypt + upload each file, then attach metadata to the employee.
     // -------------------------------------------------------------------
     if (files.length > 0) {
+        const totalIncomingBytes = files.reduce((acc, f) => acc + (f.size || f.buffer?.length || 0), 0);
+        await reserveStorageBytes(workspace._id, totalIncomingBytes, { files });
         const uploadedMeta = [];
         try {
             for (const f of files) {
@@ -1351,7 +1364,12 @@ export async function createEmployee(userId, body, files = []) {
 
             savedEmployee.documents = [...(savedEmployee.documents || []), ...uploadedMeta];
             await savedEmployee.save();
+            await commitStorageReservation(workspace._id, {
+                reservedBytes: totalIncomingBytes,
+                s3BytesDelta: totalIncomingBytes,
+            });
         } catch (err) {
+            await releaseStorageReservation(workspace._id, totalIncomingBytes).catch(() => {});
             // Roll back any partial S3 uploads
             const { deleteEncryptedBlob } = await import("../storage/s3.service.js");
             for (const m of uploadedMeta) {
@@ -1858,7 +1876,7 @@ export async function addDocumentsToEmployee(userId, idOrEmployeeId, files) {
     }
 
     const incomingBytes = files.reduce((acc, f) => acc + (f.size || f.buffer?.length || 0), 0);
-    await assertStorageQuota(workspace._id, incomingBytes, files);
+    await reserveStorageBytes(workspace._id, incomingBytes, { files });
 
     const uploadedMeta = [];
     try {
@@ -1891,6 +1909,10 @@ export async function addDocumentsToEmployee(userId, idOrEmployeeId, files) {
 
         employee.documents = [...employee.documents, ...uploadedMeta];
         await employee.save();
+        await commitStorageReservation(workspace._id, {
+            reservedBytes: incomingBytes,
+            s3BytesDelta: incomingBytes,
+        });
 
         // Log document uploads
         if (uploadedMeta.length > 0) {
@@ -1906,6 +1928,7 @@ export async function addDocumentsToEmployee(userId, idOrEmployeeId, files) {
 
         return { employee, addedCount: uploadedMeta.length };
     } catch (err) {
+        await releaseStorageReservation(workspace._id, incomingBytes).catch(() => {});
         // Roll back S3 uploads if anything fails after some succeeded
         const { deleteEncryptedBlob } = await import("../storage/s3.service.js");
         for (const m of uploadedMeta) {
@@ -2042,6 +2065,7 @@ export async function updateEmployee(userId, idOrEmployeeId, patch) {
 
     // ----- 1) Remove documents (S3 + array) -----
     let removedDocumentCount = 0;
+    let removedDocumentBytes = 0;
     if (Array.isArray(patch.removedDocumentIds) && patch.removedDocumentIds.length > 0) {
         const { deleteEncryptedBlob } = await import("../storage/s3.service.js");
         const idsToRemove = new Set(patch.removedDocumentIds);
@@ -2051,6 +2075,7 @@ export async function updateEmployee(userId, idOrEmployeeId, patch) {
             if (idsToRemove.has(doc.fileId)) {
                 try {
                     await deleteEncryptedBlob(doc.s3Key);
+                    removedDocumentBytes += Number(doc.fileSize) || 0;
                 } catch (err) {
                     console.error(
                         `[updateEmployee] failed to delete s3 ${doc.s3Key}:`,
@@ -2063,6 +2088,9 @@ export async function updateEmployee(userId, idOrEmployeeId, patch) {
             }
         }
         employee.documents = toKeep;
+        if (removedDocumentBytes > 0) {
+            await decrementWorkspaceS3Storage(employee.workspace, removedDocumentBytes).catch(() => {});
+        }
     }
 
     // ----- 2) Apply field updates -----

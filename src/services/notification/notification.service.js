@@ -184,14 +184,22 @@ export async function checkExpiringProbations(workspaceId) {
     }
 }
 
+const probationSweepCache = new Map();
+const PROBATION_SWEEP_TTL_MS = 30 * 60 * 1000;
+
 export async function getUserNotifications(userId) {
     const workspace = await getWorkspaceForUser(userId);
     if (!workspace) {
         return { notifications: [], unreadCount: 0 };
     }
 
-    // Proactively check and generate any upcoming/due probation notifications
-    await checkExpiringProbations(workspace._id).catch(() => {});
+    // Run probation notification sweep at most once per 30 mins in background without blocking notification fetch
+    const wsKey = workspace._id.toString();
+    const lastSweep = probationSweepCache.get(wsKey) || 0;
+    if (Date.now() - lastSweep > PROBATION_SWEEP_TTL_MS) {
+        probationSweepCache.set(wsKey, Date.now());
+        checkExpiringProbations(workspace._id).catch(() => {});
+    }
 
     const filter = {
         workspace: workspace._id,

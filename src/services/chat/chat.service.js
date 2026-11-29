@@ -2,11 +2,13 @@
 import mongoose from "mongoose";
 import { Conversation } from "../../model/chat/conversation.model.js";
 import { ChatMessage } from "../../model/chat/message.model.js";
+import { Conference } from "../../model/conference/conference.model.js";
 import { User } from "../../model/auth/auth.model.js";
 import { Employee } from "../../model/employee/employee.model.js";
 import { getWorkspaceOrThrow } from "../workspace/workspace.service.js";
 import { createNotification } from "../notification/notification.service.js";
 import { isEmployeeDirectReport } from "../employee/employee.service.js";
+import { emitToUsers, getActiveRoomCount } from "../realtime/rtcSignaling.service.js";
 import {
     uploadEncryptedBlob,
     getEncryptedBlob,
@@ -22,7 +24,15 @@ import {
     decryptAttachmentBuffer,
 } from "../storage/document-crypto.service.js";
 import { ApiError } from "../../utils/ApiError.js";
-import { assertStorageQuota, assertChatQuota, resolvePlanConfig } from "../workspace/plan.service.js";
+import {
+    assertStorageQuota,
+    reserveStorageBytes,
+    commitStorageReservation,
+    releaseStorageReservation,
+    assertChatQuota,
+    assertGroupChatAllowed,
+    resolvePlanConfig,
+} from "../workspace/plan.service.js";
 import { escapeRegex } from "../../utils/security.js";
 
 /**
@@ -132,9 +142,10 @@ export async function getEligibleContacts(userId, { search = "", category = "" }
         if (emp.personalEmail) employeeMapByEmail.set(emp.personalEmail.toLowerCase(), emp);
     }
 
-    // Load active conversations for current user to detect established chat contacts
+    // Load active 1-on-1 conversations for current user to detect established direct chat contacts
     const userConversations = await Conversation.find({
         workspace: workspace._id,
+        type: { $ne: "group" },
         participants: currentUser._id,
     }).select("_id participants").lean();
 
@@ -272,6 +283,7 @@ export async function getEligibleContacts(userId, { search = "", category = "" }
     const chatMembersCount = existingPartnerMap.size;
     const maxChatMembers = planConfig.maxChatMembersPerUser;
     const canStartNewChat = chatMembersCount < maxChatMembers;
+    const canCreateGroup = ["CEO", "HR", "Manager"].includes(currentCategory);
 
     return {
         currentUser: {
@@ -284,11 +296,18 @@ export async function getEligibleContacts(userId, { search = "", category = "" }
         },
         contacts: filtered,
         hrCanAccessEmployees,
+        canCreateGroup,
         quota: {
+            plan: planConfig.plan,
+            planName: planConfig.planName,
             isPaid,
             chatMembersCount,
             maxChatMembers,
             canStartNewChat,
+            groupChat: Boolean(planConfig.features.groupChat),
+            maxGroupChatMembers: planConfig.maxGroupChatMembers,
+            videoConferencing: Boolean(planConfig.features.videoConferencing),
+            maxMeetingParticipants: planConfig.maxMeetingParticipants,
         },
     };
 }
@@ -418,9 +437,10 @@ export async function startOrGetConversation(userId, { recipientId, employeeWork
         throw ApiError.notFound("Recipient user not found.");
     }
 
-    // Check if conversation already exists between these two users
+    // Check if 1-on-1 conversation already exists between these two users
     let conversation = await Conversation.findOne({
         workspace: workspace._id,
+        type: { $ne: "group" },
         participants: { $all: [currentUser._id, recipientUser._id], $size: 2 },
     });
 
@@ -494,6 +514,161 @@ export async function startOrGetConversation(userId, { recipientId, employeeWork
 }
 
 /**
+ * Create a new multi-member Group Chat (CEO, HR, or Manager; Growth plan+).
+ */
+export async function createGroupConversation(userId, { name, description = "", participantIds = [] } = {}) {
+    const workspace = await getWorkspaceOrThrow(userId);
+    const currentUser = await User.findById(userId).lean();
+    if (!currentUser) throw ApiError.unauthorized("User not found");
+
+    const currentEmployee = await findEmployeeForUser(userId, workspace._id);
+    const currentCategory = await determineUserCategory(currentUser, workspace, currentEmployee);
+    if (!["CEO", "HR", "Manager"].includes(currentCategory)) {
+        throw ApiError.forbidden("Only CEO, HR, or Managers can create group chats.");
+    }
+
+    const cleanName = String(name || "").trim();
+    if (!cleanName || cleanName.length < 2) {
+        throw ApiError.badRequest("Group name must be at least 2 characters.");
+    }
+
+    const uniqueOtherIds = Array.from(
+        new Set(
+            (Array.isArray(participantIds) ? participantIds : [])
+                .map(String)
+                .filter((id) => mongoose.isValidObjectId(id) && id !== userId.toString())
+        )
+    );
+
+    if (uniqueOtherIds.length < 1) {
+        throw ApiError.badRequest("Select at least 1 other team member to create a group chat.");
+    }
+
+    const allParticipants = [userId.toString(), ...uniqueOtherIds];
+    await assertGroupChatAllowed(workspace._id, allParticipants.length);
+
+    // Ensure all invited members belong to this workspace
+    const validUsers = await User.find({
+        _id: { $in: uniqueOtherIds },
+        $or: [{ _id: workspace.owner }, { workspaceId: workspace._id }],
+        status: { $ne: "suspended" },
+    }).select("_id").lean();
+
+    const validSet = new Set(validUsers.map((u) => u._id.toString()));
+    const verifiedParticipants = [userId.toString(), ...uniqueOtherIds.filter((id) => validSet.has(id))];
+    if (verifiedParticipants.length < 2) {
+        throw ApiError.badRequest("Selected members could not be verified in your workspace.");
+    }
+
+    const unreadInit = new Map([[userId.toString(), 0]]);
+    for (const pid of verifiedParticipants) {
+        if (pid !== userId.toString()) unreadInit.set(pid, 1);
+    }
+
+    const introText = `${currentUser.fullName || "Admin"} created group "${cleanName}"`;
+    const conversation = await Conversation.create({
+        workspace: workspace._id,
+        type: "group",
+        name: cleanName,
+        description: String(description || "").trim(),
+        admins: [userId],
+        participants: verifiedParticipants,
+        initiatedBy: userId,
+        unreadCounts: unreadInit,
+        lastMessage: {
+            text: introText,
+            sender: userId,
+            createdAt: new Date(),
+        },
+    });
+
+    await ChatMessage.create({
+        workspace: workspace._id,
+        conversation: conversation._id,
+        sender: userId,
+        messageType: "system",
+        text: introText,
+        deliveredTo: [{ user: userId, deliveredAt: new Date() }],
+        readBy: [{ user: userId, readAt: new Date() }],
+    });
+
+    const formatted = await formatConversation(conversation, currentUser._id, workspace._id);
+    const otherMemberIds = verifiedParticipants.filter((id) => id !== userId.toString());
+
+    emitToUsers(otherMemberIds, "chat:conversation-created", { conversation: formatted });
+
+    for (const targetId of otherMemberIds) {
+        createNotification({
+            workspaceId: workspace._id,
+            recipientId: targetId,
+            title: `Added to group "${cleanName}"`,
+            message: `${currentUser.fullName || "A manager"} added you to the group chat "${cleanName}".`,
+            type: "chat_message",
+            link: `/chat?conv=${conversation._id}`,
+            metadata: { conversationId: conversation._id.toString() },
+        }).catch(() => {});
+    }
+
+    return formatted;
+}
+
+/**
+ * Update a group chat (rename, add members, or remove member).
+ */
+export async function updateGroupConversation(userId, conversationId, { name, addParticipantIds = [], removeParticipantId = null } = {}) {
+    const workspace = await getWorkspaceOrThrow(userId);
+    const currentUser = await User.findById(userId).lean();
+    if (!currentUser) throw ApiError.unauthorized("User not found");
+
+    const conversation = await Conversation.findOne({
+        _id: conversationId,
+        workspace: workspace._id,
+        type: "group",
+        participants: userId,
+    });
+    if (!conversation) {
+        throw ApiError.notFound("Group chat not found or access denied.");
+    }
+
+    const emp = await findEmployeeForUser(userId, workspace._id);
+    const category = await determineUserCategory(currentUser, workspace, emp);
+    const isAdmin =
+        ["CEO", "HR"].includes(category) ||
+        (conversation.admins || []).some((a) => a.toString() === userId.toString());
+
+    if (!isAdmin) {
+        throw ApiError.forbidden("Only group admins, HR, or CEO can modify group members or settings.");
+    }
+
+    if (name !== undefined && String(name).trim().length >= 2) {
+        conversation.name = String(name).trim().slice(0, 100);
+    }
+
+    let participantStrs = conversation.participants.map((p) => p.toString());
+    if (Array.isArray(addParticipantIds) && addParticipantIds.length > 0) {
+        const cleanAdds = addParticipantIds.map(String).filter((id) => mongoose.isValidObjectId(id));
+        const merged = Array.from(new Set([...participantStrs, ...cleanAdds]));
+        await assertGroupChatAllowed(workspace._id, merged.length);
+        participantStrs = merged;
+    }
+
+    if (removeParticipantId) {
+        const targetStr = String(removeParticipantId);
+        if (targetStr === conversation.initiatedBy.toString() && targetStr !== userId.toString()) {
+            throw ApiError.badRequest("Cannot remove the group creator.");
+        }
+        participantStrs = participantStrs.filter((id) => id !== targetStr);
+        if (participantStrs.length < 2) {
+            throw ApiError.badRequest("A group chat must have at least 2 members.");
+        }
+    }
+
+    conversation.participants = participantStrs;
+    await conversation.save();
+    return await formatConversation(conversation, userId, workspace._id);
+}
+
+/**
  * List all conversations for the current user
  */
 export async function getUserConversations(userId) {
@@ -506,10 +681,10 @@ export async function getUserConversations(userId) {
         .sort({ updatedAt: -1 })
         .lean();
 
-    // Mark delivery for this user across all their incoming messages
+    // Mark delivery asynchronously without blocking conversation list response
     const convIds = conversations.map((c) => c._id);
     if (convIds.length > 0) {
-        await ChatMessage.updateMany(
+        ChatMessage.updateMany(
             {
                 conversation: { $in: convIds },
                 sender: { $ne: userId },
@@ -518,13 +693,12 @@ export async function getUserConversations(userId) {
             {
                 $push: { deliveredTo: { user: userId, deliveredAt: new Date() } },
             }
-        );
+        ).catch(() => {});
     }
 
-    const formatted = [];
-    for (const c of conversations) {
-        formatted.push(await formatConversation(c, userId, workspace._id));
-    }
+    const formatted = await Promise.all(
+        conversations.map((c) => formatConversation(c, userId, workspace._id))
+    );
 
     // Rank conversations (WhatsApp & Instagram style):
     // 1. Unseen/unread conversations (unreadCount > 0) rank on top!
@@ -547,9 +721,89 @@ export async function getUserConversations(userId) {
 }
 
 /**
- * Helper to enrich conversation object with recipient profile, unread count, and last message
+ * Helper to enrich direct or group conversation object with member info, active call, and unread count.
  */
 async function formatConversation(conversation, currentUserId, workspaceId) {
+    const unreadMap = conversation.unreadCounts || {};
+    const unread = typeof unreadMap.get === "function"
+        ? unreadMap.get(currentUserId.toString()) || 0
+        : unreadMap[currentUserId.toString()] || 0;
+
+    let activeConfInfo = null;
+    if (conversation.activeConference) {
+        const conf = await Conference.findById(conversation.activeConference)
+            .select("roomCode title status host activeParticipantIds")
+            .lean();
+        if (conf && conf.status !== "ended") {
+            const liveCount = getActiveRoomCount(conf.roomCode);
+            activeConfInfo = {
+                id: conf._id.toString(),
+                roomCode: conf.roomCode,
+                title: conf.title,
+                status: conf.status,
+                activeParticipantCount: liveCount > 0 ? liveCount : (conf.activeParticipantIds?.length || 0),
+            };
+        }
+    }
+
+    const isMine = conversation.lastMessage?.sender?.toString() === currentUserId.toString();
+
+    if (conversation.type === "group") {
+        const participantIds = (conversation.participants || []).map((p) => p.toString());
+        const adminSet = new Set((conversation.admins || []).map((a) => a.toString()));
+        const users = await User.find({ _id: { $in: participantIds } })
+            .select("fullName name email avatar role systemRole")
+            .lean();
+        const emps = await Employee.find({ workspace: workspaceId, linkedUser: { $in: participantIds } })
+            .select("linkedUser designation department avatar")
+            .lean();
+        const empMap = new Map(emps.map((e) => [e.linkedUser.toString(), e]));
+
+        const members = users.map((u) => {
+            const e = empMap.get(u._id.toString());
+            return {
+                id: u._id.toString(),
+                name: u.fullName || u.name || u.email,
+                email: u.email,
+                avatar: u.avatar || e?.avatar || "",
+                role: u.systemRole || u.role || "Employee",
+                designation: e?.designation || u.systemRole || u.role || "Member",
+                department: e?.department || "",
+                isAdmin: adminSet.has(u._id.toString()),
+            };
+        });
+
+        return {
+            id: conversation._id.toString(),
+            type: "group",
+            isGroup: true,
+            name: conversation.name || "Team Group",
+            description: conversation.description || "",
+            memberCount: members.length,
+            members,
+            isAdmin: adminSet.has(currentUserId.toString()),
+            activeConference: activeConfInfo,
+            recipient: {
+                id: conversation._id.toString(),
+                name: conversation.name || "Team Group",
+                email: "",
+                avatar: "",
+                category: "Group",
+                designation: `${members.length} members`,
+                department: conversation.description || "",
+            },
+            lastMessage: {
+                text: conversation.lastMessage?.text || "",
+                senderId: conversation.lastMessage?.sender?.toString() || "",
+                isMine,
+                status: "sent",
+                createdAt: conversation.lastMessage?.createdAt || conversation.updatedAt,
+            },
+            unreadCount: unread,
+            updatedAt: conversation.updatedAt,
+        };
+    }
+
     const recipientId = conversation.participants.find(
         (p) => p.toString() !== currentUserId.toString()
     );
@@ -574,12 +828,6 @@ async function formatConversation(conversation, currentUserId, workspaceId) {
         }
     }
 
-    const unreadMap = conversation.unreadCounts || {};
-    const unread = typeof unreadMap.get === "function"
-        ? unreadMap.get(currentUserId.toString()) || 0
-        : unreadMap[currentUserId.toString()] || 0;
-
-    const isMine = conversation.lastMessage?.sender?.toString() === currentUserId.toString();
     let lastMessageStatus = "sent";
     if (isMine && recipientId) {
         const rUnread = typeof unreadMap.get === "function"
@@ -594,6 +842,9 @@ async function formatConversation(conversation, currentUserId, workspaceId) {
 
     return {
         id: conversation._id.toString(),
+        type: "direct",
+        isGroup: false,
+        activeConference: activeConfInfo,
         recipient: recipientData,
         lastMessage: {
             text: conversation.lastMessage?.text || "",
@@ -640,6 +891,11 @@ export async function getConversationMessages(userId, conversationId, { limit = 
         .limit(Math.min(100, Number(limit) || 50))
         .lean();
 
+    const senderUsers = conversation.type === "group"
+        ? await User.find({ _id: { $in: conversation.participants } }).select("fullName name avatar").lean()
+        : [];
+    const senderMap = new Map(senderUsers.map((u) => [u._id.toString(), u]));
+
     const otherParticipantId = conversation.participants.find(
         (p) => p.toString() !== userId.toString()
     );
@@ -649,7 +905,7 @@ export async function getConversationMessages(userId, conversationId, { limit = 
         const isMine = m.sender.toString() === userId.toString();
         let status = "sent";
 
-        if (isMine && otherIdStr) {
+        if (isMine && conversation.type !== "group" && otherIdStr) {
             const isSeen = m.readBy?.some((r) => r.user?.toString() === otherIdStr);
             const isDelivered = isSeen || m.deliveredTo?.some((d) => d.user?.toString() === otherIdStr);
 
@@ -660,7 +916,13 @@ export async function getConversationMessages(userId, conversationId, { limit = 
             } else {
                 status = "sent";
             }
+        } else if (isMine && conversation.type === "group") {
+            const otherReaders = (m.readBy || []).filter((r) => r.user?.toString() !== userId.toString());
+            const otherDeliveries = (m.deliveredTo || []).filter((d) => d.user?.toString() !== userId.toString());
+            status = otherReaders.length > 0 ? "seen" : otherDeliveries.length > 0 ? "delivered" : "sent";
         }
+
+        const sUser = senderMap.get(m.sender.toString());
 
         return {
             id: m._id.toString(),
@@ -682,6 +944,8 @@ export async function getConversationMessages(userId, conversationId, { limit = 
                   }))
                 : undefined,
             senderId: m.sender.toString(),
+            senderName: sUser ? (sUser.fullName || sUser.name) : undefined,
+            senderAvatar: sUser?.avatar || undefined,
             isMine,
             status,
             createdAt: m.createdAt,
@@ -697,7 +961,72 @@ export async function getConversationMessages(userId, conversationId, { limit = 
 }
 
 /**
- * Send a message in a conversation
+ * Shared fan-out helper: increments unread counts for all recipients (direct or group),
+ * updates lastMessage, emits real-time WebSocket message, and creates notifications.
+ */
+async function dispatchMessageSideEffects({
+    conversation,
+    workspace,
+    sender,
+    userId,
+    lastMessageText,
+    clientMessage,
+    notifTitlePrefix = "New message from",
+    notifBody,
+}) {
+    const senderStr = userId.toString();
+    const otherParticipantIds = (conversation.participants || [])
+        .map((p) => p.toString())
+        .filter((pid) => pid !== senderStr);
+
+    for (const rid of otherParticipantIds) {
+        const cur = (conversation.unreadCounts?.get(rid) || 0) + 1;
+        conversation.unreadCounts.set(rid, cur);
+    }
+    conversation.unreadCounts.set(senderStr, 0);
+    conversation.lastMessage = {
+        text: lastMessageText,
+        sender: userId,
+        createdAt: new Date(),
+    };
+    await conversation.save();
+
+    const senderName = sender?.fullName || sender?.name || "Teammate";
+    emitToUsers(otherParticipantIds, "chat:message", {
+        conversationId: conversation._id.toString(),
+        message: {
+            ...clientMessage,
+            isMine: false,
+            senderName,
+            senderAvatar: sender?.avatar || "",
+        },
+    });
+
+    if (sender) {
+        const title = conversation.type === "group" && conversation.name
+            ? `${conversation.name}: ${senderName}`
+            : `${notifTitlePrefix} ${senderName}`;
+        for (const rid of otherParticipantIds) {
+            createNotification({
+                workspaceId: workspace._id,
+                recipientId: rid,
+                title,
+                message: notifBody,
+                type: "chat_message",
+                link: `/chat?conv=${conversation._id}`,
+                metadata: {
+                    conversationId: conversation._id.toString(),
+                    senderId: senderStr,
+                },
+            }).catch((err) => {
+                console.error("Non-fatal notification error on chat message:", err?.message);
+            });
+        }
+    }
+}
+
+/**
+ * Send a message in a direct or group conversation
  */
 export async function sendMessage(userId, conversationId, { text }) {
     const workspace = await getWorkspaceOrThrow(userId);
@@ -718,9 +1047,6 @@ export async function sendMessage(userId, conversationId, { text }) {
     }
 
     const sender = await User.findById(userId).lean();
-    const recipientId = conversation.participants.find(
-        (p) => p.toString() !== userId.toString()
-    );
 
     const message = await ChatMessage.create({
         workspace: workspace._id,
@@ -731,48 +1057,29 @@ export async function sendMessage(userId, conversationId, { text }) {
         readBy: [{ user: userId, readAt: new Date() }],
     });
 
-    // Update conversation last message & increment unread count for recipient
-    const recipientIdStr = recipientId.toString();
-    const currentUnread = (conversation.unreadCounts?.get(recipientIdStr) || 0) + 1;
-    conversation.unreadCounts.set(recipientIdStr, currentUnread);
-    conversation.unreadCounts.set(userId.toString(), 0);
-
-    conversation.lastMessage = {
-        text: cleanText,
-        sender: userId,
-        createdAt: new Date(),
-    };
-
-    await conversation.save();
-
-    // Create non-blocking notification for recipient
-    if (recipientId && sender) {
-        try {
-            await createNotification({
-                workspaceId: workspace._id,
-                recipientId: recipientId,
-                title: `New message from ${sender.fullName}`,
-                message: cleanText.length > 80 ? `${cleanText.substring(0, 80)}...` : cleanText,
-                type: "chat_message",
-                link: `/chat?conv=${conversation._id}`,
-                metadata: {
-                    conversationId: conversation._id.toString(),
-                    senderId: userId.toString(),
-                },
-            });
-        } catch (notifErr) {
-            console.error("Non-fatal notification error on chat message:", notifErr);
-        }
-    }
-
-    return {
+    const clientMessage = {
         id: message._id.toString(),
         text: message.text,
         senderId: userId.toString(),
+        senderName: sender?.fullName || sender?.name,
+        senderAvatar: sender?.avatar || "",
         isMine: true,
         status: "sent",
         createdAt: message.createdAt,
     };
+
+    await dispatchMessageSideEffects({
+        conversation,
+        workspace,
+        sender,
+        userId,
+        lastMessageText: cleanText,
+        clientMessage,
+        notifTitlePrefix: "New message from",
+        notifBody: cleanText.length > 80 ? `${cleanText.substring(0, 80)}...` : cleanText,
+    });
+
+    return clientMessage;
 }
 
 /**
@@ -870,7 +1177,8 @@ function formatDuration(sec) {
  */
 export async function getVoicePresignedUploadUrl(userId, conversationId, { duration = 0, mimeType = "audio/webm", size = 0 } = {}) {
     const workspace = await getWorkspaceOrThrow(userId);
-    await assertStorageQuota(workspace._id, size || 0, [{ size: size || 0 }]);
+    const voiceSize = Number(size) || 0;
+    await reserveStorageBytes(workspace._id, voiceSize, { files: [{ size: voiceSize }] });
 
     const conversation = await Conversation.findOne({
         _id: conversationId,
@@ -879,6 +1187,7 @@ export async function getVoicePresignedUploadUrl(userId, conversationId, { durat
     });
 
     if (!conversation) {
+        await releaseStorageReservation(workspace._id, voiceSize).catch(() => {});
         throw ApiError.notFound("Conversation not found or access denied.");
     }
 
@@ -886,27 +1195,47 @@ export async function getVoicePresignedUploadUrl(userId, conversationId, { durat
     // Canonical tree: messages/{conversationId}/voice/{filename}
     const s3Key = getMessageVoicePath(conversationId.toString(), `${messageId.toString()}.enc`);
 
-    // 1. Generate presigned S3 PUT URL for uploading the encrypted octet-stream
-    const presignedUrl = await getPresignedUploadUrl(s3Key, {
-        contentType: "application/octet-stream",
-        expiresIn: 300,
-    });
+    try {
+        // 1. Generate presigned S3 PUT URL for uploading the encrypted octet-stream
+        const presignedUrl = await getPresignedUploadUrl(s3Key, {
+            contentType: "application/octet-stream",
+            expiresIn: 300,
+        });
 
-    // 2. Generate envelope encryption params (DEK wrapped by master KEK, random IV, AAD)
-    const encParams = createVoiceEncryptionParams({
-        conversationId: conversationId.toString(),
-        messageId: messageId.toString(),
-    });
+        // 2. Generate envelope encryption params (DEK wrapped by master KEK, random IV, AAD)
+        const encParams = createVoiceEncryptionParams({
+            conversationId: conversationId.toString(),
+            messageId: messageId.toString(),
+        });
 
-    return {
-        messageId: messageId.toString(),
-        s3Key,
-        presignedUrl,
-        iv: encParams.ivBase64,
-        aad: encParams.aadBase64,
-        wrappedDek: encParams.wrappedDek,
-        dek: encParams.dekBase64,
-    };
+        // Auto-release abandoned presigned reservations after 5 minutes if client never calls complete
+        if (voiceSize > 0) {
+            const releaseTimer = setTimeout(async () => {
+                try {
+                    const saved = await ChatMessage.exists({ _id: messageId });
+                    if (!saved) {
+                        await releaseStorageReservation(workspace._id, voiceSize);
+                    }
+                } catch {
+                    // ignore background cleanup error
+                }
+            }, 310 * 1000);
+            if (releaseTimer.unref) releaseTimer.unref();
+        }
+
+        return {
+            messageId: messageId.toString(),
+            s3Key,
+            presignedUrl,
+            iv: encParams.ivBase64,
+            aad: encParams.aadBase64,
+            wrappedDek: encParams.wrappedDek,
+            dek: encParams.dekBase64,
+        };
+    } catch (err) {
+        await releaseStorageReservation(workspace._id, voiceSize).catch(() => {});
+        throw err;
+    }
 }
 
 /**
@@ -930,13 +1259,11 @@ export async function completeVoiceMessage(userId, conversationId, { messageId, 
     }
 
     const sender = await User.findById(userId).lean();
-    const recipientId = conversation.participants.find(
-        (p) => p.toString() !== userId.toString()
-    );
 
     const durSec = Math.max(1, Math.round(Number(duration) || 0));
     const durStr = formatDuration(durSec);
     const displayText = `Voice message (${durStr})`;
+    const voiceSize = Number(size) || 0;
 
     const messageDoc = {
         workspace: workspace._id,
@@ -947,7 +1274,7 @@ export async function completeVoiceMessage(userId, conversationId, { messageId, 
         voice: {
             s3Key,
             duration: durSec,
-            size: Number(size) || 0,
+            size: voiceSize,
             mimeType: mimeType || "audio/webm",
             iv,
             authTag,
@@ -963,41 +1290,14 @@ export async function completeVoiceMessage(userId, conversationId, { messageId, 
     }
 
     const message = await ChatMessage.create(messageDoc);
-
-    // Update conversation last message & increment unread count for recipient
-    const recipientIdStr = recipientId ? recipientId.toString() : "";
-    if (recipientIdStr) {
-        const currentUnread = (conversation.unreadCounts?.get(recipientIdStr) || 0) + 1;
-        conversation.unreadCounts.set(recipientIdStr, currentUnread);
-    }
-    conversation.unreadCounts.set(userId.toString(), 0);
-
-    conversation.lastMessage = {
-        text: displayText,
-        sender: userId,
-        createdAt: new Date(),
-    };
-
-    await conversation.save();
-
-    if (recipientId && sender) {
-        try {
-            await createNotification({
-                workspaceId: workspace._id,
-                recipientId: recipientId,
-                title: `Voice message from ${sender.fullName}`,
-                message: displayText,
-                type: "chat_message",
-                link: `/chat?conv=${conversation._id}`,
-                metadata: {
-                    conversationId: conversation._id.toString(),
-                    senderId: userId.toString(),
-                },
-            });
-        } catch {}
+    if (voiceSize > 0) {
+        await commitStorageReservation(workspace._id, {
+            reservedBytes: voiceSize,
+            s3BytesDelta: voiceSize,
+        }).catch(() => {});
     }
 
-    return {
+    const clientMessage = {
         id: message._id.toString(),
         text: message.text,
         messageType: "voice",
@@ -1007,10 +1307,25 @@ export async function completeVoiceMessage(userId, conversationId, { messageId, 
             size: message.voice.size,
         },
         senderId: userId.toString(),
+        senderName: sender?.fullName || sender?.name,
+        senderAvatar: sender?.avatar || "",
         isMine: true,
         status: "sent",
         createdAt: message.createdAt,
     };
+
+    await dispatchMessageSideEffects({
+        conversation,
+        workspace,
+        sender,
+        userId,
+        lastMessageText: displayText,
+        clientMessage,
+        notifTitlePrefix: "Voice message from",
+        notifBody: displayText,
+    });
+
+    return clientMessage;
 }
 
 /**
@@ -1019,52 +1334,53 @@ export async function completeVoiceMessage(userId, conversationId, { messageId, 
 export async function uploadDirectVoiceMessage(userId, conversationId, { buffer, duration = 0, mimeType = "audio/webm" }) {
     const workspace = await getWorkspaceOrThrow(userId);
     const voiceSize = buffer?.length || 0;
-    await assertStorageQuota(workspace._id, voiceSize, [{ size: voiceSize }]);
+    await reserveStorageBytes(workspace._id, voiceSize, { files: [{ size: voiceSize }] });
 
-    const conversation = await Conversation.findOne({
-        _id: conversationId,
-        workspace: workspace._id,
-        participants: userId,
-    });
-
-    if (!conversation) {
-        throw ApiError.notFound("Conversation not found or access denied.");
-    }
-
-    const messageId = new mongoose.Types.ObjectId();
-    // Canonical tree: messages/{conversationId}/voice/{filename}
-    let s3Key = getMessageVoicePath(conversationId.toString(), `${messageId.toString()}.enc`);
-
-    // 1. Server-side envelope encryption
-    const encrypted = encryptVoiceBuffer(buffer, {
-        conversationId: conversationId.toString(),
-        messageId: messageId.toString(),
-    });
-
-    // 2. Upload ciphertext to S3 (with fallback for development if IAM user lacks messages/* permission)
     try {
-        await uploadEncryptedBlob(s3Key, encrypted.ciphertext);
-    } catch (err) {
-        if (/AccessDenied|not authorized/i.test(err?.message)) {
-            console.warn(`[chat] S3 write to "${s3Key}" failed with AccessDenied. Falling back to legacy prefix for testing IAM policy.`);
-            s3Key = `employees/${workspace._id}/chats/${conversationId}/${messageId.toString()}.enc`;
-            await uploadEncryptedBlob(s3Key, encrypted.ciphertext);
-        } else {
-            throw err;
-        }
-    }
+        const conversation = await Conversation.findOne({
+            _id: conversationId,
+            workspace: workspace._id,
+            participants: userId,
+        });
 
-    // 3. Save message
-    return await completeVoiceMessage(userId, conversationId, {
-        messageId: messageId.toString(),
-        s3Key,
-        duration,
-        size: buffer.length,
-        mimeType,
-        iv: encrypted.iv,
-        authTag: encrypted.authTag,
-        wrappedDek: encrypted.wrappedDek,
-    });
+        if (!conversation) {
+            throw ApiError.notFound("Conversation not found or access denied.");
+        }
+
+        const messageId = new mongoose.Types.ObjectId();
+        let s3Key = getMessageVoicePath(conversationId.toString(), `${messageId.toString()}.enc`);
+
+        const encrypted = encryptVoiceBuffer(buffer, {
+            conversationId: conversationId.toString(),
+            messageId: messageId.toString(),
+        });
+
+        try {
+            await uploadEncryptedBlob(s3Key, encrypted.ciphertext);
+        } catch (err) {
+            if (/AccessDenied|not authorized/i.test(err?.message)) {
+                console.warn(`[chat] S3 write to "${s3Key}" failed with AccessDenied. Falling back to legacy prefix for testing IAM policy.`);
+                s3Key = `employees/${workspace._id}/chats/${conversationId}/${messageId.toString()}.enc`;
+                await uploadEncryptedBlob(s3Key, encrypted.ciphertext);
+            } else {
+                throw err;
+            }
+        }
+
+        return await completeVoiceMessage(userId, conversationId, {
+            messageId: messageId.toString(),
+            s3Key,
+            duration,
+            size: buffer.length,
+            mimeType,
+            iv: encrypted.iv,
+            authTag: encrypted.authTag,
+            wrappedDek: encrypted.wrappedDek,
+        });
+    } catch (err) {
+        await releaseStorageReservation(workspace._id, voiceSize).catch(() => {});
+        throw err;
+    }
 }
 
 /**
@@ -1121,111 +1437,78 @@ export async function uploadChatAttachment(userId, conversationId, { buffer, fil
     }
 
     const size = fileSize || buffer?.length || 0;
-    await assertStorageQuota(workspace._id, size, [{ size }]);
-
-    const conversation = await Conversation.findOne({
-        _id: conversationId,
-        workspace: workspace._id,
-        participants: userId,
-    });
-
-    if (!conversation) {
-        throw ApiError.notFound("Conversation not found or access denied.");
-    }
-
-    const messageId = new mongoose.Types.ObjectId();
-    const fileId = new mongoose.Types.ObjectId().toString();
-
-    // S3 Canonical path: messages/{conversationId}/attachments/{fileId}.enc
-    let s3Key = getMessageAttachmentPath(conversationId.toString(), `${fileId}.enc`);
-
-    // Client-side / Envelope Encryption (AES-256-GCM) with KEK / wrapped DEK
-    const encrypted = encryptAttachmentBuffer(buffer, {
-        conversationId: conversationId.toString(),
-        fileId,
-    });
+    await reserveStorageBytes(workspace._id, size, { files: [{ size }] });
 
     try {
-        await uploadEncryptedBlob(s3Key, encrypted.ciphertext);
-    } catch (err) {
-        if (/AccessDenied|not authorized/i.test(err?.message)) {
-            console.warn(`[chat] S3 write to "${s3Key}" failed with AccessDenied. Falling back to prefix for testing IAM policy.`);
-            s3Key = `employees/${workspace._id}/chats/${conversationId}/attachments/${fileId}.enc`;
-            await uploadEncryptedBlob(s3Key, encrypted.ciphertext);
-        } else {
-            throw err;
+        const conversation = await Conversation.findOne({
+            _id: conversationId,
+            workspace: workspace._id,
+            participants: userId,
+        });
+
+        if (!conversation) {
+            throw ApiError.notFound("Conversation not found or access denied.");
         }
-    }
 
-    const isImage = (mimeType || "").toLowerCase().startsWith("image/");
-    const msgType = isImage ? "image" : "file";
-    const cleanFileName = String(fileName || "attachment").trim();
+        const messageId = new mongoose.Types.ObjectId();
+        const fileId = new mongoose.Types.ObjectId().toString();
 
-    const message = await ChatMessage.create({
-        _id: messageId,
-        workspace: workspace._id,
-        conversation: conversation._id,
-        sender: userId,
-        messageType: msgType,
-        text: cleanFileName,
-        attachments: [
-            {
-                fileId,
-                fileName: cleanFileName,
-                fileSize: size,
-                mimeType,
-                s3Key,
-                iv: encrypted.iv,
-                authTag: encrypted.authTag,
-                wrappedDek: encrypted.wrappedDek,
-                kekVersion: 1,
-            },
-        ],
-        deliveredTo: [{ user: userId, deliveredAt: new Date() }],
-        readBy: [{ user: userId, readAt: new Date() }],
-    });
+        // S3 Canonical path: messages/{conversationId}/attachments/{fileId}.enc
+        let s3Key = getMessageAttachmentPath(conversationId.toString(), `${fileId}.enc`);
 
-    // Update conversation lastMessage & unread count for recipient
-    const recipientId = conversation.participants.find(
-        (p) => p.toString() !== userId.toString()
-    );
-    if (recipientId) {
-        const recipientIdStr = recipientId.toString();
-        const currentUnread = (conversation.unreadCounts?.get(recipientIdStr) || 0) + 1;
-        conversation.unreadCounts.set(recipientIdStr, currentUnread);
-    }
-    conversation.unreadCounts.set(userId.toString(), 0);
+        // Client-side / Envelope Encryption (AES-256-GCM) with KEK / wrapped DEK
+        const encrypted = encryptAttachmentBuffer(buffer, {
+            conversationId: conversationId.toString(),
+            fileId,
+        });
 
-    conversation.lastMessage = {
-        text: isImage ? `Image: ${cleanFileName}` : `File: ${cleanFileName}`,
-        sender: userId,
-        createdAt: new Date(),
-    };
-
-    await conversation.save();
-
-    // Send notification
-    const sender = await User.findById(userId).lean();
-    if (recipientId && sender) {
         try {
-            await createNotification({
-                workspaceId: workspace._id,
-                recipientId: recipientId,
-                title: `New attachment from ${sender.fullName}`,
-                message: cleanFileName,
-                type: "chat_message",
-                link: `/chat?conv=${conversation._id}`,
-                metadata: {
-                    conversationId: conversation._id.toString(),
-                    senderId: userId.toString(),
-                },
-            });
-        } catch (notifErr) {
-            console.error("Non-fatal notification error on attachment:", notifErr);
+            await uploadEncryptedBlob(s3Key, encrypted.ciphertext);
+        } catch (err) {
+            if (/AccessDenied|not authorized/i.test(err?.message)) {
+                console.warn(`[chat] S3 write to "${s3Key}" failed with AccessDenied. Falling back to prefix for testing IAM policy.`);
+                s3Key = `employees/${workspace._id}/chats/${conversationId}/attachments/${fileId}.enc`;
+                await uploadEncryptedBlob(s3Key, encrypted.ciphertext);
+            } else {
+                throw err;
+            }
         }
-    }
 
-    return {
+        const isImage = (mimeType || "").toLowerCase().startsWith("image/");
+        const msgType = isImage ? "image" : "file";
+        const cleanFileName = String(fileName || "attachment").trim();
+
+        const message = await ChatMessage.create({
+            _id: messageId,
+            workspace: workspace._id,
+            conversation: conversation._id,
+            sender: userId,
+            messageType: msgType,
+            text: cleanFileName,
+            attachments: [
+                {
+                    fileId,
+                    fileName: cleanFileName,
+                    fileSize: size,
+                    mimeType,
+                    s3Key,
+                    iv: encrypted.iv,
+                    authTag: encrypted.authTag,
+                    wrappedDek: encrypted.wrappedDek,
+                    kekVersion: 1,
+                },
+            ],
+            deliveredTo: [{ user: userId, deliveredAt: new Date() }],
+            readBy: [{ user: userId, readAt: new Date() }],
+        });
+
+        await commitStorageReservation(workspace._id, {
+            reservedBytes: size,
+            s3BytesDelta: size,
+        });
+
+    const sender = await User.findById(userId).lean();
+    const clientMessage = {
         id: message._id.toString(),
         text: message.text,
         messageType: message.messageType,
@@ -1238,10 +1521,29 @@ export async function uploadChatAttachment(userId, conversationId, { buffer, fil
             },
         ],
         senderId: userId.toString(),
+        senderName: sender?.fullName || sender?.name,
+        senderAvatar: sender?.avatar || "",
         isMine: true,
         status: "sent",
         createdAt: message.createdAt,
     };
+
+        await dispatchMessageSideEffects({
+            conversation,
+            workspace,
+            sender,
+            userId,
+            lastMessageText: isImage ? `Image: ${cleanFileName}` : `File: ${cleanFileName}`,
+            clientMessage,
+            notifTitlePrefix: "New attachment from",
+            notifBody: cleanFileName,
+        });
+
+        return clientMessage;
+    } catch (err) {
+        await releaseStorageReservation(workspace._id, size).catch(() => {});
+        throw err;
+    }
 }
 
 /**

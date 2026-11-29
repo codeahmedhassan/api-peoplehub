@@ -25,7 +25,7 @@ const chatMessageSchema = new Schema(
         },
         messageType: {
             type: String,
-            enum: ["text", "voice", "image", "video", "file"],
+            enum: ["text", "voice", "image", "video", "file", "system", "call"],
             default: "text",
         },
         text: {

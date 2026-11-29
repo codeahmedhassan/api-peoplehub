@@ -14,6 +14,7 @@ import { startAttendanceRollupJob } from "./jobs/attendance-rollup.job.js";
 import { requestTraceMiddleware } from "./middleware/observability/requestTrace.middleware.js";
 import { jsonCompressionMiddleware } from "./middleware/performance/compression.middleware.js";
 import { syncAllWorkspacesStorage } from "./services/workspace/plan.service.js";
+import { initRtcSignalingServer } from "./services/realtime/rtcSignaling.service.js";
 import { globalApiLimiter } from "./middleware/rateLimit/rateLimit.middleware.js";
 import { sanitizeObjectInPlace } from "./utils/security.js";
 
@@ -97,8 +98,8 @@ const corsOptions = {
     },
     credentials: true,
     methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-    allowedHeaders: ["Content-Type", "Authorization", "x-device-key", "X-Requested-With", "Cache-Control"],
-    exposedHeaders: ["Content-Disposition"],
+    allowedHeaders: ["Content-Type", "Authorization", "x-device-key", "X-Requested-With", "Cache-Control", "Range"],
+    exposedHeaders: ["Content-Disposition", "Content-Range", "Accept-Ranges", "Content-Length"],
     maxAge: 86400,
     optionsSuccessStatus: 204,
 };
@@ -135,6 +136,7 @@ app.use(errorHandler);
     const server = app.listen(env.port, () => {
         console.log(`API running at port ${env.port} (${env.nodeEnv})`);
     });
+    initRtcSignalingServer(server, { allowedOrigins, isProd: env.isProd });
 
     const shutdown = async (signal) => {
         console.log(`[shutdown] Received ${signal}. Closing HTTP server and DB connection...`);

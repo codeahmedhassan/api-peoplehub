@@ -13,8 +13,10 @@ export class ApiError extends Error {
     static unauthorized(message = "Unauthorized") {
         return new ApiError(401, message);
     }
-    static forbidden(message = "Forbidden") {
-        return new ApiError(403, message);
+    static forbidden(message = "Forbidden", code = null) {
+        const err = new ApiError(403, message);
+        if (code) err.code = code;
+        return err;
     }
     static notFound(message = "Not found") {
         return new ApiError(404, message);
