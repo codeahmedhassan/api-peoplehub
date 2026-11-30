@@ -312,11 +312,11 @@ const workspaceSchema = new Schema(
             },
             maxEmployees: {
                 type: Number,
-                default: 20,
+                default: 10,
             },
             maxDevices: {
                 type: Number,
-                default: 2,
+                default: 1,
             },
             upgradedAt: {
                 type: Date,
@@ -491,8 +491,18 @@ workspaceSchema.methods.toSafeJSON = function () {
                 typeof this.subscription?.storageLimitBytes === "number"
                     ? this.subscription.storageLimitBytes
                     : 262144000,
-            maxEmployees: typeof this.subscription?.maxEmployees === "number" ? this.subscription.maxEmployees : 20,
-            maxDevices: typeof this.subscription?.maxDevices === "number" ? this.subscription.maxDevices : 2,
+            maxEmployees:
+                !this.subscription?.plan || this.subscription.plan === "free"
+                    ? 10
+                    : typeof this.subscription?.maxEmployees === "number"
+                    ? this.subscription.maxEmployees
+                    : 10,
+            maxDevices:
+                !this.subscription?.plan || this.subscription.plan === "free"
+                    ? 1
+                    : typeof this.subscription?.maxDevices === "number"
+                    ? this.subscription.maxDevices
+                    : 1,
             upgradedAt: this.subscription?.upgradedAt || null,
         },
         payslipSettings: this.payslipSettings || {},

@@ -24,8 +24,8 @@ export const PLAN_CONFIGS = {
         yearlyMonthlyPriceUsd: 0,
         isPaid: false,
         storageLimitBytes: 250 * MB, // 250 MB combined DB + S3 cap
-        maxEmployees: 20,
-        maxDevices: 2,
+        maxEmployees: 10,
+        maxDevices: 1,
         maxChatMembersPerUser: 2,
         maxGroupChatMembers: 0,
         maxMeetingParticipants: 0,
@@ -410,7 +410,7 @@ export async function assertDeviceQuota(workspaceId) {
 
     if (deviceCount >= config.maxDevices) {
         throw ApiError.forbidden(
-            `${config.planName} allows a maximum of ${config.maxDevices} active biometric devices (${deviceCount}/${config.maxDevices} used). Upgrade your plan to connect more devices.`,
+            `${config.planName} allows a maximum of ${config.maxDevices} active biometric ${config.maxDevices === 1 ? "device" : "devices"} (${deviceCount}/${config.maxDevices} used). Upgrade your plan to connect more devices.`,
             "DEVICE_LIMIT_REACHED"
         );
     }
