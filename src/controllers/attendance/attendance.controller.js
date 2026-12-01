@@ -1,6 +1,8 @@
 // src/controllers/attendance/attendance.controller.js
 import { asyncHandler } from "../../utils/asyncHandler.js";
 import { ApiResponse } from "../../utils/ApiResponse.js";
+import { ApiError } from "../../utils/ApiError.js";
+import { getWorkspaceOrThrow } from "../../services/workspace/workspace.service.js";
 import {
     listAttendance,
     getAttendanceSummary,
@@ -85,10 +87,7 @@ export const exportController = asyncHandler(async (req, res) => {
 });
 
 export const rollupController = asyncHandler(async (req, res) => {
-    const workspace = await Workspace.findOne({ owner: req.userId });
-    if (!workspace) {
-        return res.status(403).json(new ApiResponse(403, null, "No workspace found"));
-    }
+    const workspace = await getWorkspaceOrThrow(req.userId);
     const result = await triggerRollupForWorkspace(workspace);
     return res.status(200).json(new ApiResponse(200, result, "Rollup run"));
 });

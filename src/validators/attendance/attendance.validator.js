@@ -27,7 +27,7 @@ export const markAttendanceSchema = Joi.object({
                 employeeId: Joi.string().trim().max(40).required(),
                 date: dateString.required(),
                 status: Joi.string()
-                    .valid("present", "absent", "late", "half-day", "on-leave")
+                    .valid("present", "absent", "late", "half-day", "on-leave", "remote")
                     .required(),
                 checkIn: Joi.date().iso().allow(null),
                 checkOut: Joi.date().iso().allow(null),

@@ -949,6 +949,7 @@ export async function sendPayslipEmail({
     department,
     designation,
     companyName,
+    workspaceId = null,
     period,
     currency = "PKR",
     workingDays = 30,
@@ -965,7 +966,7 @@ export async function sendPayslipEmail({
     accountNumber = "Not Configured",
     payslipSettings = {},
 }) {
-    if (!(await checkWorkspacePaidPlan(companyName))) {
+    if (!(await checkWorkspacePaidPlan(workspaceId || companyName))) {
         return { skipped: true, reason: "PLAN_UPGRADE_REQUIRED" };
     }
     const showEarnings = payslipSettings.showEarnings !== false;

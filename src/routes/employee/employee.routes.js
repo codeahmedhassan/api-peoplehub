@@ -132,10 +132,10 @@ router.get("/", requireAuth, requirePermission("employees", "view"), listEmploye
 router.get("/next-id", requireAuth, getNextEmployeeIdController);
 router.get("/managers", requireAuth, getWorkspaceManagersController);
 router.get("/export", requireAuth, requirePermission("employees", "view"), exportEmployeesController);
-router.post("/managers/replace", requireAuth, replaceManagerController);
-router.post("/managers/assign", requireAuth, bulkAssignManagerController);
-router.post("/bulk-import", requireAuth, uploadBulkImportFile, bulkImportEmployeesController);
-router.get("/correction-requests", requireAuth, listCorrectionRequestsController);
+router.post("/managers/replace", requireAuth, requirePermission("employees", "edit"), replaceManagerController);
+router.post("/managers/assign", requireAuth, requirePermission("employees", "edit"), bulkAssignManagerController);
+router.post("/bulk-import", requireAuth, requirePermission("employees", "create"), uploadBulkImportFile, bulkImportEmployeesController);
+router.get("/correction-requests", requireAuth, requirePermission("employees", "view"), listCorrectionRequestsController);
 router.post("/correction-requests/:requestId/approve", requireAuth, approveCorrectionRequestController);
 router.post("/correction-requests/:requestId/reject", requireAuth, rejectCorrectionRequestController);
 

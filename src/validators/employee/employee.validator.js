@@ -148,7 +148,7 @@ export const updateEmployeeSchema = Joi.object({
     employeeCategory: Joi.string().valid(...EMPLOYEE_CATEGORIES, ""),
 
     // Contact
-    personalEmail: Joi.string().email().max(254).allow(""),
+    personalEmail: Joi.string().email().max(254).allow("", null),
     workEmail: Joi.string().email().max(254).allow("", null),
     dateOfBirth: Joi.string().isoDate().allow("", null),
     residentialAddress: Joi.string().trim().max(300).allow(""),
@@ -197,7 +197,11 @@ export const updateEmployeeSchema = Joi.object({
     // Documents & Access — only the fields the PATCH manages.
     nationalId: Joi.string().trim().max(60).allow(""),
     createLogin: Joi.boolean(),
-    loginEmail: Joi.string().email().max(254).allow(""),
+    loginEmail: Joi.when("createLogin", {
+        is: true,
+        then: Joi.string().email().max(254).required(),
+        otherwise: Joi.string().email().max(254).allow("", null),
+    }),
     systemRole: Joi.string().valid(...SYSTEM_ROLES),
     sendInvitation: Joi.boolean(),
 
@@ -211,5 +215,4 @@ export const updateEmployeeSchema = Joi.object({
         .max(5).default([]),
 })
     .min(1) // reject empty PATCH bodies
-    .with("createLogin", ["loginEmail"])
     .with("sendInvitation", ["loginEmail"]);

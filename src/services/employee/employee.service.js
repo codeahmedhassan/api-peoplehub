@@ -468,17 +468,39 @@ export async function getEmployeeDetailBundle(userId, idOrEmployeeId) {
 
     const vettingChecksResult = (() => {
             const hasIdDoc = (employee.documents || []).some(
-                (d) => d.type === "id_proof" || d.type === "passport" || /id|cnic|passport|national/i.test(d.label || "") || /id|cnic|passport|national/i.test(d.fileName || "")
+                (d) =>
+                    d.type === "National ID" ||
+                    d.type === "Passport" ||
+                    d.type === "id_proof" ||
+                    d.type === "passport" ||
+                    /id|cnic|passport|national/i.test(d.label || "") ||
+                    /id|cnic|passport|national/i.test(d.fileName || "")
             );
             const idDoc = (employee.documents || []).find(
-                (d) => d.type === "id_proof" || d.type === "passport" || /id|cnic|passport|national/i.test(d.label || "") || /id|cnic|passport|national/i.test(d.fileName || "")
+                (d) =>
+                    d.type === "National ID" ||
+                    d.type === "Passport" ||
+                    d.type === "id_proof" ||
+                    d.type === "passport" ||
+                    /id|cnic|passport|national/i.test(d.label || "") ||
+                    /id|cnic|passport|national/i.test(d.fileName || "")
             );
 
             const hasEducationDoc = (employee.documents || []).some(
-                (d) => d.type === "degree" || d.type === "certificate" || /degree|transcript|diploma|education/i.test(d.label || "") || /degree|transcript|diploma|education/i.test(d.fileName || "")
+                (d) =>
+                    d.type === "Degree / Certificate" ||
+                    d.type === "degree" ||
+                    d.type === "certificate" ||
+                    /degree|certificate|transcript|diploma|education/i.test(d.label || "") ||
+                    /degree|certificate|transcript|diploma|education/i.test(d.fileName || "")
             );
             const educationDoc = (employee.documents || []).find(
-                (d) => d.type === "degree" || d.type === "certificate" || /degree|transcript|diploma|education/i.test(d.label || "") || /degree|transcript|diploma|education/i.test(d.fileName || "")
+                (d) =>
+                    d.type === "Degree / Certificate" ||
+                    d.type === "degree" ||
+                    d.type === "certificate" ||
+                    /degree|certificate|transcript|diploma|education/i.test(d.label || "") ||
+                    /degree|certificate|transcript|diploma|education/i.test(d.fileName || "")
             );
 
             const hasReference = Boolean(
@@ -570,7 +592,7 @@ export async function getEmployeeDetailBundle(userId, idOrEmployeeId) {
 
     const isSelf = Boolean(
         (callerEmployee && callerEmployee._id?.toString() === employee._id.toString()) ||
-        (caller?._id && employee.user && caller._id.toString() === employee.user.toString()) ||
+        (caller?._id && employee.linkedUser && caller._id.toString() === employee.linkedUser.toString()) ||
         (caller?.email && (caller.email.toLowerCase() === (employee.workEmail || "").toLowerCase() || caller.email.toLowerCase() === (employee.personalEmail || "").toLowerCase()))
     );
 
@@ -1117,14 +1139,9 @@ function parseDate(v) {
 /**
  * Helper to ensure operational authority when CEO override is disabled and HR exists.
  */
-export async function assertOperationalAuthority(userId, workspace, isCEO, isHR) {
-    if (isCEO && !isHR && workspace.ceoFullControlWithHr === false) {
-        const { checkWorkspaceHasHR } = await import("../workspace/workspace.service.js");
-        const hasHR = await checkWorkspaceHasHR(workspace._id, workspace.owner);
-        if (hasHR) {
-            throw ApiError.forbidden("HR delegation is active and CEO operational override is disabled. Operational actions are managed by HR.");
-        }
-    }
+export async function assertOperationalAuthority(_userId, _workspace, isCEO, isHR) {
+    // CEO has unrestricted operational parity with HR per workspace policy (AGENTS.md Rule A)
+    if (isCEO || isHR) return;
 }
 
 /**
@@ -1206,24 +1223,28 @@ export async function createEmployee(userId, body, files = []) {
     let linkedUser = null;
     let inviteToken = null;
     if (body.createLogin && body.loginEmail) {
-        const existing = await User.findOne({ email: body.loginEmail });
+        const normalizedLoginEmail = body.loginEmail.trim().toLowerCase();
+        const existing = await User.findOne({ email: normalizedLoginEmail });
         if (existing) {
             throw ApiError.conflict(
                 `A user with email ${body.loginEmail} already exists.`
             );
         }
 
+        const resolvedSysRole = body.systemRole || "Employee";
+        const mappedUserRole = resolvedSysRole === "HR" ? "HR" : resolvedSysRole === "Manager" ? "Manager" : resolvedSysRole === "Admin" ? "Administrator" : "Employee";
+
         linkedUser = await User.create({
             fullName: `${body.firstName} ${body.lastName}`.trim(),
-            email: body.loginEmail,
+            email: normalizedLoginEmail,
             password: "!" + crypto.randomBytes(32).toString("hex"),
             company: workspace.companyName,
             companySize: "1-10",
-            role: "Other",
+            role: mappedUserRole,
             status: "pending", // Will become "active" after invite accepted
             emailVerified: true, // We trust the admin's input for the email
             setupCompletedAt: null, // They'll need to go through setup-workspace
-            systemRole: body.systemRole || "Employee", // Store the role
+            systemRole: resolvedSysRole, // Store the role
             permissions: assignedPermissions,
             workspaceId: workspace._id,
         });
@@ -1408,7 +1429,7 @@ export async function createEmployee(userId, body, files = []) {
         await recordAuditLog({
             workspaceId: workspace._id,
             actorId: userId,
-            actorName: caller?.fullName,
+            actorName: callerUser?.fullName || "HR",
             actorRole: isCEO ? "CEO" : isHR ? "HR" : "Administrator",
             action: "employee.create",
             module: "Employees",
@@ -1560,12 +1581,15 @@ export async function getCallerRoleContext(userId, workspace) {
 
     const roleStr = String(caller.role || "").toLowerCase().trim();
     const systemRoleStr = String(caller.systemRole || callerEmployee?.systemRole || "").toLowerCase().trim();
+    const isExplicitLowPrivilege = systemRoleStr === "employee" || systemRoleStr === "viewer";
+
     const isHrExplicit = Boolean(
         roleStr === "hr" ||
+        roleStr === "hr manager" ||
+        roleStr === "hr generalist" ||
         systemRoleStr === "hr" ||
         callerEmployee?.systemRole === "HR" ||
-        /hr|human resource/i.test(callerEmployee?.designation || "") ||
-        /hr|human resource/i.test(callerEmployee?.department || "")
+        (!isExplicitLowPrivilege && /\bhr\b|human resource/i.test(callerEmployee?.designation || ""))
     );
 
     let isCEO = !isHrExplicit && Boolean(
@@ -1573,7 +1597,8 @@ export async function getCallerRoleContext(userId, workspace) {
         roleStr === "founder / ceo" ||
         roleStr === "founder" ||
         roleStr === "ceo" ||
-        roleStr === "administrator"
+        roleStr === "administrator" ||
+        systemRoleStr === "admin"
     );
 
     let isHR = Boolean(
@@ -1584,11 +1609,11 @@ export async function getCallerRoleContext(userId, workspace) {
     );
 
     const isManager = Boolean(
-        !isCEO && !isHR && (
+        !isCEO && !isHR && !isExplicitLowPrivilege && (
             roleStr === "manager" ||
             systemRoleStr === "manager" ||
             callerEmployee?.systemRole === "Manager" ||
-            /manager|lead|supervisor|head/i.test(callerEmployee?.designation || "")
+            /manager|supervisor/i.test(callerEmployee?.designation || "")
         )
     );
 
@@ -1966,16 +1991,6 @@ export async function updateEmployee(userId, idOrEmployeeId, patch) {
         throw ApiError.forbidden("The details of the CEO and Founder cannot be changed by HR.");
     }
 
-    // Rule: CEO Authority disabled enforcement
-    if (isCEO && !isHR) {
-        const { checkWorkspaceHasHR } = await import("../workspace/workspace.service.js");
-        const hasHR = await checkWorkspaceHasHR(workspace._id, workspace.owner);
-        const ceoFullControl = workspace.ceoFullControlWithHr !== undefined ? Boolean(workspace.ceoFullControlWithHr) : true;
-        if (hasHR && !ceoFullControl) {
-            throw ApiError.forbidden("HR exists in the organization and CEO Authority is disabled. Employee modifications are delegated to HR.");
-        }
-    }
-
     // Rule: The HR cannot change their own status. It can only be changed by the CEO.
     if (patch.employmentStatus !== undefined && patch.employmentStatus !== employee.employmentStatus) {
         const isSelf = Boolean(
@@ -2095,6 +2110,14 @@ export async function updateEmployee(userId, idOrEmployeeId, patch) {
 
     // ----- 2) Apply field updates -----
     const previousEmploymentStatus = employee.employmentStatus;
+    const previousFieldSnapshot = {
+        designation: employee.designation,
+        department: employee.department,
+        employmentStatus: employee.employmentStatus,
+        salaryAmount: employee.salaryAmount,
+        salaryCurrency: employee.salaryCurrency,
+        systemRole: employee.systemRole,
+    };
     const setField = (key, transform) => {
         if (patch[key] === undefined) return;
         const value = transform ? transform(patch[key]) : patch[key];
@@ -2165,13 +2188,12 @@ export async function updateEmployee(userId, idOrEmployeeId, patch) {
     }
 
     if (patch.workSchedule !== undefined || patch.workingHours !== undefined) {
-        const raw = patch.workSchedule !== undefined ? patch.workSchedule : patch.workingHours;
+        const raw = patch.workingHours !== undefined ? patch.workingHours : patch.workSchedule;
         const pNum = parseFloat(raw) || 8;
-        employee.workSchedule = `${pNum} ${pNum === 1 ? 'hour' : 'hours'}`;
+        employee.workSchedule = `${pNum} ${pNum === 1 ? "hour" : "hours"}`;
         employee.workingHours = pNum;
     }
 
-    setField("workSchedule");
     setField("workShift");
     setField("weeklyWorkingDays");
     setField("attendanceLocation");
@@ -2366,13 +2388,13 @@ export async function updateEmployee(userId, idOrEmployeeId, patch) {
     ];
 
     for (const field of fieldsToLog) {
-        // If the patch included this field and the value changed
-        if (patch[field.key] !== undefined && patch[field.key] !== employee[field.key]) {
-            // Format salary nicely
-            const oldVal = field.key === "salaryAmount" ? `${employee.salaryCurrency} ${employee[field.key]}` : employee[field.key];
-            const newVal = field.key === "salaryAmount" ? `${employee.salaryCurrency} ${patch[field.key]}` : patch[field.key];
+        // Compare against pre-mutation snapshot so change logs are recorded accurately
+        const prevVal = previousFieldSnapshot[field.key];
+        const nextVal = employee[field.key];
+        if (patch[field.key] !== undefined && String(nextVal ?? "") !== String(prevVal ?? "")) {
+            const oldVal = field.key === "salaryAmount" ? `${previousFieldSnapshot.salaryCurrency || ""} ${prevVal ?? 0}`.trim() : prevVal;
+            const newVal = field.key === "salaryAmount" ? `${employee.salaryCurrency || ""} ${nextVal ?? 0}`.trim() : nextVal;
 
-            // Don't show "null" or "undefined"
             const from = oldVal || "—";
             const to = newVal || "—";
 
@@ -2419,7 +2441,7 @@ export async function updateEmployee(userId, idOrEmployeeId, patch) {
         await recordAuditLog({
             workspaceId: workspace._id,
             actorId: userId,
-            actorName: caller?.fullName,
+            actorName: callerUser?.fullName || "HR",
             actorRole: isCEO ? "CEO" : "HR",
             action: "employee.update",
             module: "Employees",
@@ -2472,7 +2494,7 @@ export async function requestAttendanceUpdate(userId, idOrEmployeeId, data = {})
 
     const isSelf = Boolean(
         (callerEmployee && callerEmployee._id?.toString() === employee._id.toString()) ||
-        (caller?._id && employee.user && caller._id.toString() === employee.user.toString()) ||
+        (caller?._id && employee.linkedUser && caller._id.toString() === employee.linkedUser.toString()) ||
         (caller?.email && (caller.email.toLowerCase() === (employee.workEmail || "").toLowerCase() || caller.email.toLowerCase() === (employee.personalEmail || "").toLowerCase()))
     );
 
@@ -2809,14 +2831,6 @@ export async function approveCorrectionRequest(userId, requestId, options = {}) 
         throw ApiError.forbidden("Only HR and CEO can verify and approve employee requests.");
     }
 
-    if (isCEO && !isHR && workspace.ceoFullControlWithHr === false) {
-        const { checkWorkspaceHasHR } = await import("../workspace/workspace.service.js");
-        const hasHR = await checkWorkspaceHasHR(workspace._id, workspace.owner);
-        if (hasHR) {
-            throw ApiError.forbidden("HR delegation is active and CEO operational override is disabled. Operational actions are managed by HR.");
-        }
-    }
-
     const request = await EmployeeCorrectionRequest.findOne({
         _id: requestId,
         workspace: workspace._id,
@@ -3024,23 +3038,19 @@ export async function approveCorrectionRequest(userId, requestId, options = {}) 
         return { success: true, employee };
     }
 
-    // 2. Handle employee deletion request
+    // 2. Handle employee offboarding / deletion request (preserve records per DB safety rules)
     if (request.requestType === "employee_deletion") {
         if (employee) {
             await notifyManagerResignationIfNeeded(workspace._id, employee);
-            const { deleteEncryptedBlob } = await import("../storage/s3.service.js");
-            for (const doc of employee.documents || []) {
-                try {
-                    await deleteEncryptedBlob(doc.s3Key);
-                } catch {}
-            }
+            employee.employmentStatus = "Terminated";
+            employee.isActive = false;
+            await employee.save();
             if (employee.linkedUser) {
                 try {
                     const { User } = await import("../../model/auth/auth.model.js");
-                    await User.deleteOne({ _id: employee.linkedUser });
+                    await User.updateOne({ _id: employee.linkedUser }, { $set: { status: "inactive" } });
                 } catch {}
             }
-            await Employee.deleteOne({ _id: employee._id });
 
     try {
         const { recordAuditLog } = await import("../audit/auditLog.service.js");
@@ -3049,12 +3059,12 @@ export async function approveCorrectionRequest(userId, requestId, options = {}) 
             actorId: userId,
             actorName: isCEO ? "CEO" : "HR",
             actorRole: isCEO ? "CEO" : "HR",
-            action: "employee.delete",
+            action: "employee.offboard",
             module: "Employees",
             targetId: employee.employeeId,
             targetName: `${employee.firstName} ${employee.lastName}`.trim(),
             targetType: "Employee",
-            description: `Permanently deleted employee record for ${employee.firstName} ${employee.lastName} (${employee.employeeId})`,
+            description: `Approved offboarding request and set ${employee.firstName} ${employee.lastName} (${employee.employeeId}) to Terminated`,
             details: {
                 employeeId: employee.employeeId,
                 department: employee.department,
@@ -3364,8 +3374,8 @@ export async function rejectCorrectionRequest(userId, requestId, reason = "") {
 export async function bulkImportEmployees(userId, { fileBuffer, fileMime, fileName, rawRecords }) {
     const workspace = await getWorkspaceOrThrow(userId);
     const { isCEO, isHR, isManager } = await getCallerRoleContext(userId, workspace);
-    if (isManager) {
-        throw ApiError.forbidden("Managers cannot import employees. Only HR can perform bulk employee imports.");
+    if (isManager || (!isCEO && !isHR)) {
+        throw ApiError.forbidden("Only HR and CEO can perform bulk employee imports.");
     }
     await assertOperationalAuthority(userId, workspace, isCEO, isHR);
 

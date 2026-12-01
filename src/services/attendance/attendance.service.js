@@ -1,6 +1,7 @@
 // src/services/attendance/attendance.service.js
 import mongoose from "mongoose";
 import { AttendanceRecord } from "../../model/attendance/attendance.model.js";
+import { LeaveRequest } from "../../model/leave/leave.model.js";
 import { Employee } from "../../model/employee/employee.model.js";
 import { Workspace } from "../../model/workspace/workspace.model.js";
 import { User } from "../../model/auth/auth.model.js";
@@ -74,10 +75,10 @@ async function resolveEmployeeFilter(workspaceId, query) {
 }
 
 /**
- * Resolves all employee ObjectIds that report to a manager (or is the manager himself).
+ * Resolves all employee ObjectIds that report directly to a manager (never self).
  */
 async function getManagerEmployeeIds(workspaceId, caller, callerEmployee) {
-    const filter = buildManagerDirectReportsMongoFilter(workspaceId, caller, callerEmployee, { includeSelf: true });
+    const filter = buildManagerDirectReportsMongoFilter(workspaceId, caller, callerEmployee, { includeSelf: false });
     const teamEmployees = await Employee.find(filter).select("_id").lean();
     return teamEmployees.map((e) => e._id);
 }
@@ -457,8 +458,7 @@ export async function getTodayAttendance(userId, clientDate = null) {
     const workspace = await getWorkspaceOrThrow(userId);
     const { caller, callerEmployee, isCEO, isHR, isManager } = await getCallerRoleContext(userId, workspace);
     const hasHR = await checkWorkspaceHasHR(workspace._id, workspace.owner);
-    const ceoOverride = workspace.ceoFullControlWithHr !== undefined ? Boolean(workspace.ceoFullControlWithHr) : true;
-    const canMarkAttendance = isHR || (isCEO && (!hasHR || ceoOverride));
+    const canMarkAttendance = isHR || isCEO;
 
     const today = (clientDate && /^\d{4}-\d{2}-\d{2}$/.test(String(clientDate).trim()))
         ? String(clientDate).trim()
@@ -591,16 +591,8 @@ export async function markAttendance(userId, body) {
     const workspace = await getWorkspaceOrThrow(userId);
     const { isCEO, isHR, isManager } = await getCallerRoleContext(userId, workspace);
 
-    if (isManager) {
+    if (isManager && !isCEO && !isHR) {
         throw ApiError.forbidden("Managers cannot mark attendance. Only HR can manually mark employee attendance.");
-    }
-
-    if (isCEO && !isHR && workspace.ceoFullControlWithHr === false) {
-        const { checkWorkspaceHasHR } = await import("../workspace/workspace.service.js");
-        const hasHR = await checkWorkspaceHasHR(workspace._id, workspace.owner);
-        if (hasHR) {
-            throw ApiError.forbidden("HR delegation is active and CEO operational override is disabled. Operational actions are managed by HR.");
-        }
     }
 
     const todayStr = getDateInTimezone(new Date(), workspace?.timezone);
@@ -731,12 +723,31 @@ export async function rollupWorkspace(workspace, dates) {
 
     const holidayDates = new Set(holidays.map((h) => h.date));
 
-    // All active employees in the workspace
-    const employees = await Employee.find({ workspace: workspaceId })
-        .select("_id workArrangement workingHours isActive status joiningDate createdAt")
+    // All active, attendance-eligible employees in the workspace
+    const employees = await Employee.find({
+        workspace: workspaceId,
+        isDeleted: { $ne: true },
+        employmentStatus: { $nin: ["Terminated", "Resigned", "Inactive"] },
+        attendanceEligibility: { $ne: "Not Eligible" },
+    })
+        .select("_id workArrangement workingHours isActive employmentStatus attendanceEligibility joiningDate createdAt")
         .lean();
 
     if (employees.length === 0) return { created: 0 };
+
+    // Load approved leaves covering any of the rollup dates
+    const minDate = dates[0];
+    const maxDate = dates[dates.length - 1];
+    const approvedLeaves = minDate && maxDate
+        ? await LeaveRequest.find({
+              workspace: workspaceId,
+              status: "approved",
+              startDate: { $lte: maxDate },
+              endDate: { $gte: minDate },
+          })
+              .select("employee startDate endDate")
+              .lean()
+        : [];
 
     let created = 0;
 
@@ -749,6 +760,11 @@ export async function rollupWorkspace(workspace, dates) {
             .select("employee")
             .lean();
         const have = new Set(existing.map((r) => r.employee.toString()));
+        const onApprovedLeave = new Set(
+            approvedLeaves
+                .filter((lv) => lv.startDate <= date && lv.endDate >= date)
+                .map((lv) => lv.employee.toString())
+        );
 
         const isHoliday = holidayDates.has(date);
         const weekend = isWeekend(date, weekendDays);
@@ -756,7 +772,8 @@ export async function rollupWorkspace(workspace, dates) {
         // Bulk write for everyone who doesn't have a record
         const ops = [];
         for (const emp of employees) {
-            if (have.has(emp._id.toString())) continue;
+            const empKey = emp._id.toString();
+            if (have.has(empKey)) continue;
 
             const hireDateStr = getEmployeeHireDateStr(emp);
             if (hireDateStr && date < hireDateStr) {
@@ -764,11 +781,24 @@ export async function rollupWorkspace(workspace, dates) {
                 continue;
             }
 
+            const isOnLeave = onApprovedLeave.has(empKey);
             const isRemote = /remote/i.test(emp.workArrangement || "");
-            const status = isHoliday ? "holiday" : weekend ? "weekend" : (isRemote ? "remote" : "absent");
+            const status = isHoliday
+                ? "holiday"
+                : weekend
+                ? "weekend"
+                : isOnLeave
+                ? "on-leave"
+                : isRemote
+                ? "remote"
+                : "absent";
             const reqHours = Number(emp.workingHours) || 8;
-            const hoursWorked = (status === "remote") ? reqHours : 0;
-            const note = (isRemote && !isHoliday && !weekend) ? "Auto-marked: Remote work arrangement" : "";
+            const hoursWorked = (status === "remote" || status === "on-leave") ? reqHours : 0;
+            const note = isOnLeave
+                ? "Auto-marked: Approved leave"
+                : isRemote && !isHoliday && !weekend
+                ? "Auto-marked: Remote work arrangement"
+                : "";
 
             ops.push({
                 updateOne: {
@@ -826,7 +856,7 @@ export async function triggerRollupForWorkspace(workspace, days = null) {
 
     const result = await rollupWorkspace(workspace, dates);
 
-    workspace.attendance.lastRollupDate = dates[dates.length - 1];
+    workspace.attendance.lastRollupDate = today;
     await workspace.save();
 
     return { skipped: false, ...result, dates };

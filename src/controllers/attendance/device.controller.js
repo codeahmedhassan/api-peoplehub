@@ -10,6 +10,7 @@ import { asyncHandler } from "../../utils/asyncHandler.js";
 import { AttendanceRecord } from "../../model/attendance/attendance.model.js";
 import { calculateAttendanceHoursAndDeduction } from "../../services/attendance/attendance.service.js";
 import { assertDeviceQuota } from "../../services/workspace/plan.service.js";
+import { getDateInTimezone } from "../../utils/timezone.js";
 
 // --- Admin: Get all devices ---
 export const getDevices = asyncHandler(async (req, res) => {
@@ -141,12 +142,22 @@ export const handleDevicePunch = asyncHandler(async (req, res) => {
     if (!link) throw ApiError.notFound(`No employee linked to device user ID: ${deviceUserId}`);
 
     const punchTime = new Date(timestamp);
-    const dateString = punchTime.toISOString().slice(0, 10);
+    if (Number.isNaN(punchTime.getTime())) {
+        throw ApiError.badRequest("Invalid punch timestamp");
+    }
 
     const [employee, workspace] = await Promise.all([
         Employee.findById(link.employee),
         Workspace.findById(device.workspace),
     ]);
+    if (!employee || employee.isDeleted) {
+        throw ApiError.notFound("Linked employee record not found");
+    }
+    if (["Terminated", "Resigned", "Inactive"].includes(employee.employmentStatus)) {
+        throw ApiError.badRequest(`Cannot record punch for ${employee.employmentStatus} employee`);
+    }
+
+    const dateString = getDateInTimezone(punchTime, workspace?.timezone);
 
     let record = await AttendanceRecord.findOne({
         workspace: device.workspace,

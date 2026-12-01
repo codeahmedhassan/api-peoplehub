@@ -10,7 +10,15 @@ export const EMPLOYMENT_TYPES = [
     "Remote Job",
 ];
 
-export const EMPLOYMENT_STATUSES = ["Active", "Probation", "Inactive"];
+export const EMPLOYMENT_STATUSES = [
+    "Active",
+    "Probation",
+    "Inactive",
+    "Terminated",
+    "Resigned",
+    "Suspended",
+    "On Leave",
+];
 
 export const WORK_ARRANGEMENTS = ["On-site", "Remote", "Hybrid"];
 

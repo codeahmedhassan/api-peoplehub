@@ -315,7 +315,11 @@ export async function getWorkspacePlanUsage(workspaceId) {
     const config = resolvePlanConfig(workspace.subscription);
 
     const [employeeCount, deviceCount, storageDetails] = await Promise.all([
-        Employee.countDocuments({ workspace: workspace._id, isDeleted: { $ne: true } }),
+        Employee.countDocuments({
+            workspace: workspace._id,
+            isDeleted: { $ne: true },
+            employmentStatus: { $nin: ["Terminated", "Resigned"] },
+        }),
         Device.countDocuments({ workspace: workspace._id, status: { $ne: "revoked" } }),
         getWorkspaceStorageDetails(workspace._id, { persist: true }),
     ]);
@@ -388,7 +392,11 @@ export async function assertEmployeeQuota(workspaceId, incomingCount = 1) {
     if (!workspace) throw ApiError.notFound("Workspace not found");
 
     const config = resolvePlanConfig(workspace.subscription);
-    const employeeCount = await Employee.countDocuments({ workspace: workspaceId, isDeleted: { $ne: true } });
+    const employeeCount = await Employee.countDocuments({
+        workspace: workspaceId,
+        isDeleted: { $ne: true },
+        employmentStatus: { $nin: ["Terminated", "Resigned"] },
+    });
 
     if (employeeCount + incomingCount > config.maxEmployees) {
         throw ApiError.forbidden(

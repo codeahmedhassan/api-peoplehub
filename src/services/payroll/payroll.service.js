@@ -13,6 +13,7 @@ import { calculateAllLeaveBalances } from "../leave/leave.service.js";
 import { resolvePlanConfig } from "../workspace/plan.service.js";
 import { ApiError } from "../../utils/ApiError.js";
 import { evaluateSafeArithmetic } from "../../utils/security.js";
+import { getDateInTimezone } from "../../utils/timezone.js";
 
 // -------------------------------------------------------------------
 // Standard Seed Components for New Workspaces
@@ -185,9 +186,48 @@ export function isComponentEligibleForEmployee(comp, emp) {
     return true;
 }
 
+function extractFormulaRefs(formula = "") {
+    return (String(formula || "").match(/\b[a-zA-Z_][a-zA-Z0-9_]*\b/g) || []).map((s) => s.toUpperCase());
+}
+
+function sortComponentsByDependency(components) {
+    const basic = components.filter((c) => c.code === "BASIC");
+    const rest = components.filter((c) => c.code !== "BASIC");
+    const byCode = new Map(rest.map((c) => [String(c.code || "").toUpperCase(), c]));
+    const visited = new Set();
+    const visiting = new Set();
+    const ordered = [...basic];
+
+    const visit = (comp) => {
+        const key = String(comp.code || "").toUpperCase();
+        if (visited.has(key) || visiting.has(key)) return;
+        visiting.add(key);
+
+        let deps = [];
+        if (comp.calculationMethod === "percent_components" && Array.isArray(comp.selectedComponentCodes)) {
+            deps = comp.selectedComponentCodes.map((c) => String(c || "").toUpperCase());
+        } else if (comp.calculationMethod === "formula" && comp.formula) {
+            deps = extractFormulaRefs(comp.formula);
+        }
+
+        for (const dep of deps) {
+            if (dep !== key && byCode.has(dep)) {
+                visit(byCode.get(dep));
+            }
+        }
+        visiting.delete(key);
+        visited.add(key);
+        ordered.push(comp);
+    };
+
+    for (const c of rest) visit(c);
+    return ordered;
+}
+
 export function calculateEmployeePayroll(components, context) {
     const basicSalary = Number(context.basicSalary || 0);
-    const workingDays = Number(context.workingDays || 30);
+    const workingDays = Number(context.workingDays ?? 30);
+    const denomDays = workingDays > 0 ? workingDays : (Number(context.monthBaseDays) || 30);
     const unpaidDays = Number(context.unpaidDays || 0);
     const overtimeHours = Number(context.overtimeHours || 0);
 
@@ -214,8 +254,8 @@ export function calculateEmployeePayroll(components, context) {
     const employerSnapshots = [];
     const reimbursementSnapshots = [];
 
-    // Filter and sort active components (Basic first)
-    const activeComps = components.filter((c) => c.status === "active");
+    // Filter active components and resolve dependency order so formulas/subtotals never read 0 prematurely
+    const activeComps = sortComponentsByDependency(components.filter((c) => c.status === "active"));
 
     for (const comp of activeComps) {
         if (comp.code === "BASIC") {
@@ -292,11 +332,11 @@ export function calculateEmployeePayroll(components, context) {
             case "per_day": {
                 let dailyRate = 0;
                 if (comp.perDayBasis === "gross_30") {
-                    dailyRate = runningGross / workingDays;
+                    dailyRate = denomDays > 0 ? runningGross / denomDays : 0;
                 } else if (comp.perDayBasis === "custom_rate") {
                     dailyRate = comp.customDailyRate || 0;
                 } else {
-                    dailyRate = basicSalary / workingDays;
+                    dailyRate = denomDays > 0 ? basicSalary / denomDays : 0;
                 }
                 const isAbsenceComp = comp.code === "UNPAID_ABSENCE" || comp.code.includes("ABSENCE") || comp.code.includes("LOP");
                 const days = isAbsenceComp
@@ -804,9 +844,10 @@ export async function generatePayrollBatch(workspaceId, month, userId, adjustmen
     const mm = String(mStr).padStart(2, "0");
     const daysInMonth = new Date(year, mStr, 0).getDate();
     const today = new Date();
-    const todayIso = today.toISOString().slice(0, 10);
+    const todayIso = getDateInTimezone(today, workspace.timezone);
     const isCurrentOngoingMonth = month === todayIso.slice(0, 7);
-    const elapsedDays = isCurrentOngoingMonth ? Math.min(daysInMonth, today.getDate()) : daysInMonth;
+    const todayDay = parseInt(todayIso.split("-")[2], 10) || today.getDate();
+    const elapsedDays = isCurrentOngoingMonth ? Math.min(daysInMonth, todayDay) : daysInMonth;
 
     const fromIso = `${year}-${mm}-01`;
     const toIso = `${year}-${mm}-${String(elapsedDays).padStart(2, "0")}`;
@@ -859,7 +900,7 @@ export async function generatePayrollBatch(workspaceId, month, userId, adjustmen
                 }
             } else {
                 if (joinDay > 1) {
-                    empWorkingDays = Math.max(1, monthBaseDays - joinDay);
+                    empWorkingDays = Math.max(1, monthBaseDays - joinDay + 1);
                 }
             }
         } else if (empJoiningIso > toIso) {
@@ -926,7 +967,7 @@ export async function generatePayrollBatch(workspaceId, month, userId, adjustmen
             unpaidDays = breakdown.unpaidDays;
         }
 
-        // Check active loan monthly installments
+        // Check active loan monthly installments eligible by month
         const activeLoans = await EmployeeLoan.find({
             workspace: workspaceId,
             employee: emp._id,
@@ -936,16 +977,18 @@ export async function generatePayrollBatch(workspaceId, month, userId, adjustmen
 
         let loanDeductionTotal = 0;
         activeLoans.forEach((l) => {
+            if (l.startMonth && l.startMonth > month) return;
             loanDeductionTotal += Math.min(l.monthlyInstallment, l.remainingBalance);
         });
 
-        // Check short hours / early departure deductions from attendance records if enabled
+        // Check short hours / early departure deductions from working days (avoid double-charging absent/leave/weekend days)
         let shortHoursDeductionTotal = 0;
         if (workspace?.attendance?.deductShortHours) {
             const monthRecords = await AttendanceRecord.find({
                 workspace: workspaceId,
                 employee: emp._id,
                 date: { $gte: fromIso, $lte: toIso },
+                status: { $nin: ["absent", "holiday", "weekend", "on-leave"] },
             }).select("deductionAmount").lean();
             shortHoursDeductionTotal = monthRecords.reduce((sum, r) => sum + (Number(r.deductionAmount) || 0), 0);
             shortHoursDeductionTotal = Math.round(shortHoursDeductionTotal * 100) / 100;
@@ -957,9 +1000,10 @@ export async function generatePayrollBatch(workspaceId, month, userId, adjustmen
         }
 
         // Run calculation engine for this employee based on effective working days
-        const basePay = emp.salaryAmount || emp.basicSalary || (emp.grossSalary ? Math.round(emp.grossSalary * 0.5) : 75000);
-        const fullMonthlyDailyRate = basePay / monthBaseDays;
-        const periodBasic = Math.round(fullMonthlyDailyRate * empWorkingDays);
+        const rawBasePay = emp.salaryAmount ?? emp.basicSalary ?? (emp.grossSalary ? Math.round(emp.grossSalary * 0.5) : 0);
+        const basePay = Number(rawBasePay) || 0;
+        const fullMonthlyDailyRate = basePay / (monthBaseDays || 30);
+        const periodBasic = empWorkingDays > 0 ? Math.round(fullMonthlyDailyRate * empWorkingDays) : 0;
 
         const empWorkingHours = emp.workingHours || (parseFloat(emp.workSchedule) || settings.dailyWorkingHours || 8);
         const calculated = calculateEmployeePayroll(components, {
@@ -977,16 +1021,17 @@ export async function generatePayrollBatch(workspaceId, month, userId, adjustmen
             employee: emp,
         });
 
-        // Ensure functional overtime payout if hours worked > 0
+        // Ensure functional overtime payout using workspace overtime multiplier
+        const otMultiplier = Number(settings.overtimeMultiplier) || 1.5;
         const hourlyRate = Math.round(fullMonthlyDailyRate / (empWorkingHours || 8));
-        const otPayout = overtimeHours * Math.round(hourlyRate * 1.5);
+        const otPayout = Math.round(overtimeHours * hourlyRate * otMultiplier);
         if (overtimeHours > 0 && !calculated.earnings.some((e) => e.code === "OT" || e.name?.toLowerCase().includes("overtime"))) {
             calculated.earnings.push({
                 code: "OT",
                 name: "Overtime Allowance",
                 type: "earning",
                 amount: otPayout,
-                formulaApplied: `${overtimeHours} hrs × 1.5 × ${hourlyRate}/hr`,
+                formulaApplied: `${overtimeHours} hrs × ${otMultiplier} × ${hourlyRate}/hr`,
                 isTaxable: true,
                 includeInGross: true,
             });
@@ -1026,13 +1071,45 @@ export async function generatePayrollBatch(workspaceId, month, userId, adjustmen
         }
 
         // 1. Calculate Daily Rate based on workspace payroll settings
+        const safeDenomDays = empWorkingDays > 0 ? empWorkingDays : (monthBaseDays || 30);
         let dailyRate = 0;
         if (settings.unpaidAbsenceMethod === "gross_30") {
-            dailyRate = calculated.grossSalary / (empWorkingDays || 30);
+            dailyRate = calculated.grossSalary / safeDenomDays;
         } else if (settings.unpaidAbsenceMethod === "custom_rate") {
             dailyRate = settings.customDailyAbsenceRate || 0;
         } else {
-            dailyRate = calculated.basicSalary / (empWorkingDays || 30);
+            dailyRate = calculated.basicSalary / safeDenomDays;
+        }
+
+        // 1b. Late Arrival Policy Deduction (if enabled in PayrollSettings)
+        if (settings.autoMarkLatePenalties) {
+            const lateCount = await AttendanceRecord.countDocuments({
+                workspace: workspaceId,
+                employee: emp._id,
+                date: { $gte: fromIso, $lte: toIso },
+                status: "late",
+            });
+            const graceCount = Number(settings.lateArrivalGraceCount ?? 3);
+            const excessLate = Math.max(0, lateCount - graceCount);
+            if (excessLate > 0) {
+                const latePenaltyAmt =
+                    settings.lateArrivalDeductionType === "daily_salary_percent"
+                        ? Math.round(excessLate * dailyRate * ((Number(settings.lateArrivalDeductionPercent) || 25) / 100))
+                        : Math.round(excessLate * (Number(settings.lateArrivalDeductionAmount) || 0));
+                if (latePenaltyAmt > 0) {
+                    calculated.deductions.push({
+                        code: "LATE_PENALTY",
+                        name: "Late Arrival Policy Penalty",
+                        type: "deduction",
+                        amount: latePenaltyAmt,
+                        formulaApplied: `${lateCount} late arrivals (${graceCount} grace free, ${excessLate} penalized)`,
+                        isTaxable: false,
+                        includeInGross: false,
+                    });
+                    calculated.totalDeductions += latePenaltyAmt;
+                    calculated.netSalary = Math.max(0, calculated.netSalary - latePenaltyAmt);
+                }
+            }
         }
 
         // 2. Excess / Unpaid Leave Deduction (deduct salary if employee takes leaves they don't have)
@@ -1429,8 +1506,8 @@ export async function approveBatch(workspaceId, batchId, userId) {
             await createNotification({
                 workspaceId,
                 recipientId: null,
-                title: "Payroll Disbursed",
-                message: `Payroll for ${batch.month} (${batch.entries.length} employees) has been disbursed successfully.`,
+                title: "Payroll Approved",
+                message: `Payroll for ${batch.month} (${batch.entries.length} employees) has been approved and is ready for disbursement.`,
                 type: "payroll_reminder",
                 link: "/payroll/processing",
                 metadata: { batchId: batch._id, month: batch.month },
@@ -1486,6 +1563,7 @@ export async function disburseBatch(workspaceId, batchId) {
                 status: "active",
             });
             for (const loan of loans) {
+                if (loan.startMonth && loan.startMonth > batch.month) continue;
                 const deduction = Math.min(loan.monthlyInstallment, loan.remainingBalance);
                 loan.totalRepaid += deduction;
                 loan.remainingBalance = Math.max(0, loan.remainingBalance - deduction);
@@ -1589,6 +1667,7 @@ export async function emailPayslip(workspaceId, { batchId, employeeId, month }) 
     const { sendPayslipEmail } = await import("../email/email.service.js");
     await sendPayslipEmail({
         to: email,
+        workspaceId: workspace?._id?.toString(),
         userName: entry.employeeName || emp?.fullName || "Staff Member",
         employeeId: entry.employeeId,
         department: entry.department || emp?.department || "General",
@@ -1642,11 +1721,27 @@ export async function getLoans(workspaceId) {
 }
 
 export async function createLoan(workspaceId, data) {
+    const principalAmount = Number(data.principalAmount);
+    const monthlyInstallment = Number(data.monthlyInstallment);
+    if (!Number.isFinite(principalAmount) || principalAmount <= 0) {
+        throw ApiError.badRequest("Principal loan amount must be greater than zero.");
+    }
+    if (!Number.isFinite(monthlyInstallment) || monthlyInstallment <= 0) {
+        throw ApiError.badRequest("Monthly installment must be greater than zero.");
+    }
+
     const [emp, workspace] = await Promise.all([
-        Employee.findOne({ _id: data.employeeId, workspace: workspaceId }),
+        Employee.findOne({
+            _id: data.employeeId,
+            workspace: workspaceId,
+            isDeleted: { $ne: true },
+        }),
         Workspace.findById(workspaceId).select("currency").lean(),
     ]);
     if (!emp) throw ApiError.notFound("Employee not found.");
+    if (["Terminated", "Resigned"].includes(emp.employmentStatus)) {
+        throw ApiError.badRequest(`Cannot issue a loan to an employee with status ${emp.employmentStatus}.`);
+    }
 
     const loanCurrency = (emp.salaryCurrency || emp.currency || data.currency || workspace?.currency || "PKR").toUpperCase();
 
@@ -1655,11 +1750,11 @@ export async function createLoan(workspaceId, data) {
         employee: emp._id,
         loanType: data.loanType || "salary_advance",
         title: data.title || "Salary Advance",
-        principalAmount: data.principalAmount,
-        totalDisbursed: data.principalAmount,
+        principalAmount,
+        totalDisbursed: principalAmount,
         totalRepaid: 0,
-        remainingBalance: data.principalAmount,
-        monthlyInstallment: data.monthlyInstallment,
+        remainingBalance: principalAmount,
+        monthlyInstallment,
         startMonth: data.startMonth || new Date().toISOString().slice(0, 7),
         currency: loanCurrency,
         status: "active",
@@ -1671,12 +1766,23 @@ export async function createLoan(workspaceId, data) {
 }
 
 export async function updateLoanStatus(workspaceId, loanId, status) {
+    const allowedStatuses = new Set(["active", "paused", "completed", "cancelled", "rejected"]);
+    if (!allowedStatuses.has(status)) {
+        throw ApiError.badRequest("Invalid loan status.");
+    }
+
+    const existing = await EmployeeLoan.findOne({ _id: loanId, workspace: workspaceId }).lean();
+    if (!existing) throw ApiError.notFound("Loan record not found.");
+    if (existing.status === "completed" && status !== "completed") {
+        throw ApiError.badRequest("Completed loans cannot be reopened.");
+    }
+
     const [workspace, loan] = await Promise.all([
         Workspace.findById(workspaceId).select("currency").lean(),
         EmployeeLoan.findOneAndUpdate(
             { _id: loanId, workspace: workspaceId },
             { status },
-            { new: true }
+            { new: true, runValidators: true }
         )
             .populate("employee", "firstName lastName employeeId department designation avatar salaryCurrency currency")
             .lean(),
@@ -1850,9 +1956,10 @@ export async function getAttendanceAdjustments(workspaceId, month) {
     const mm = String(mStr).padStart(2, "0");
     const daysInMonth = new Date(year, mStr, 0).getDate();
     const today = new Date();
-    const todayIso = today.toISOString().slice(0, 10);
+    const todayIso = getDateInTimezone(today, workspace.timezone);
     const isCurrentOngoingMonth = month === todayIso.slice(0, 7);
-    const elapsedDays = isCurrentOngoingMonth ? Math.min(daysInMonth, today.getDate()) : daysInMonth;
+    const todayDay = parseInt(todayIso.split("-")[2], 10) || today.getDate();
+    const elapsedDays = isCurrentOngoingMonth ? Math.min(daysInMonth, todayDay) : daysInMonth;
 
     const fromIso = `${year}-${mm}-01`;
     const toIso = `${year}-${mm}-${String(elapsedDays).padStart(2, "0")}`;
@@ -1870,6 +1977,7 @@ export async function getAttendanceAdjustments(workspaceId, month) {
     // Load active employees
     const employees = await Employee.find({
         workspace: workspaceId,
+        isDeleted: { $ne: true },
         employmentStatus: { $in: ["Active", "Probation", "On Leave"] },
     }).sort({ firstName: 1, lastName: 1 }).lean();
 
@@ -1902,7 +2010,7 @@ export async function getAttendanceAdjustments(workspaceId, month) {
                 }
             } else {
                 if (joinDay > 1) {
-                    empWorkingDays = Math.max(1, monthBaseDays - joinDay);
+                    empWorkingDays = Math.max(1, monthBaseDays - joinDay + 1);
                 } else {
                     empWorkingDays = effectiveWorkingDays;
                 }
@@ -1951,15 +2059,18 @@ export async function getAttendanceAdjustments(workspaceId, month) {
         }
 
         if (isManualOverride && batchEntry) {
-            finalUnpaid = Number(batchEntry.unpaidDays) ?? breakdown.unpaidDays;
-            finalPresent = Number(batchEntry.presentDays) ?? breakdown.presentDays;
-            finalOt = Number(batchEntry.overtimeHours) ?? finalOt;
+            const parsedUnpaid = Number(batchEntry.unpaidDays);
+            const parsedPresent = Number(batchEntry.presentDays);
+            const parsedOt = Number(batchEntry.overtimeHours);
+            finalUnpaid = Number.isFinite(parsedUnpaid) ? parsedUnpaid : breakdown.unpaidDays;
+            finalPresent = Number.isFinite(parsedPresent) ? parsedPresent : breakdown.presentDays;
+            finalOt = Number.isFinite(parsedOt) ? parsedOt : finalOt;
             if (batchEntry.workingDays) {
                 empWorkingDays = Number(batchEntry.workingDays);
             }
         }
 
-        const fullBasic = Number(emp.salaryAmount || emp.basicSalary || 75000);
+        const fullBasic = Number(emp.salaryAmount ?? emp.basicSalary ?? 0) || 0;
         const periodBasic = Math.round((fullBasic / monthBaseDays) * empWorkingDays);
         const empCurrency = emp.salaryCurrency || emp.currency || workspace.currency || "PKR";
 

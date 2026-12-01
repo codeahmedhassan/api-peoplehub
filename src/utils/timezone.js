@@ -25,10 +25,35 @@ export function parseTimezoneOffsetMinutes(timezoneString) {
  * Falls back to UTC if the timezone string can't be parsed.
  */
 export function getDateInTimezone(date, timezoneString) {
+    const parsedDate = date instanceof Date ? date : new Date(date ?? Date.now());
+    const safeDate = Number.isNaN(parsedDate.getTime()) ? new Date() : parsedDate;
+
     const offsetMin = parseTimezoneOffsetMinutes(timezoneString);
-    const shiftMs = (offsetMin ?? 0) * 60 * 1000;
-    const shifted = new Date(date.getTime() + shiftMs);
-    return shifted.toISOString().slice(0, 10);
+    if (offsetMin !== null) {
+        const shiftMs = offsetMin * 60 * 1000;
+        const shifted = new Date(safeDate.getTime() + shiftMs);
+        return shifted.toISOString().slice(0, 10);
+    }
+
+    // Support standard IANA timezones like "Asia/Karachi" or "America/New_York"
+    if (timezoneString && typeof timezoneString === "string") {
+        try {
+            const parts = new Intl.DateTimeFormat("en-CA", {
+                timeZone: timezoneString.trim(),
+                year: "numeric",
+                month: "2-digit",
+                day: "2-digit",
+            }).formatToParts(safeDate);
+            const y = parts.find((p) => p.type === "year")?.value;
+            const m = parts.find((p) => p.type === "month")?.value;
+            const day = parts.find((p) => p.type === "day")?.value;
+            if (y && m && day) return `${y}-${m}-${day}`;
+        } catch {
+            // Invalid IANA timezone string — fall back to UTC below
+        }
+    }
+
+    return safeDate.toISOString().slice(0, 10);
 }
 
 /**

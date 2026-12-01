@@ -242,6 +242,10 @@ export async function getEmployeeWeekendLeaveAccruals(workspace, employeeId) {
     let totalExpired = 0;
 
     for (const item of rawAccruals) {
+        if (item.isExpired) {
+            totalExpired += item.daysEarned;
+            continue;
+        }
         if (remainingToDeduct > 0) {
             const take = Math.min(item.daysEarned, remainingToDeduct);
             item.usedAmount = take;
@@ -249,8 +253,6 @@ export async function getEmployeeWeekendLeaveAccruals(workspace, employeeId) {
             item.isUsed = item.used;
             remainingToDeduct -= take;
             totalUsed += take;
-        } else if (item.isExpired) {
-            totalExpired += item.daysEarned;
         }
     }
 
@@ -929,11 +931,7 @@ export async function createLeaveRequest(userId, body) {
             });
 
             if (!targetEmployee) {
-                // Also check if user is listed in designated department or direct team
-                targetEmployee = await Employee.findOne({
-                    workspace: workspace._id,
-                    $or: [{ _id: body.employeeId }, { employeeId: body.employeeId }],
-                });
+                throw ApiError.forbidden("Managers can only apply for leave on behalf of their direct reports.");
             }
 
             appliedOnBehalf = true;
@@ -1011,7 +1009,25 @@ export async function createLeaveRequest(userId, body) {
     } else {
         computedDays = calculateDaysBetween(startDate, endDate, false, false);
     }
-    const totalDays = Number(body.totalDays) > 0 ? Number(body.totalDays) : computedDays;
+    // Always compute totalDays server-side from dates and leave duration mode
+    const totalDays = computedDays;
+
+    // Prevent overlapping active leave requests for the same employee (except hourly/short permission overlaps)
+    if (category === "leave") {
+        const overlap = await LeaveRequest.findOne({
+            workspace: workspace._id,
+            employee: targetEmployee._id,
+            category: "leave",
+            status: { $in: ["pending_manager", "pending_hr", "pending_ceo", "approved"] },
+            startDate: { $lte: endDate },
+            endDate: { $gte: startDate },
+        }).select("startDate endDate status").lean();
+        if (overlap) {
+            throw ApiError.conflict(
+                `An active ${overlap.status.replace(/_/g, " ")} leave request already overlaps ${overlap.startDate} to ${overlap.endDate}.`
+            );
+        }
+    }
 
     const applicantName = `${targetEmployee.firstName} ${targetEmployee.lastName}`.trim();
 
@@ -1045,14 +1061,26 @@ export async function createLeaveRequest(userId, body) {
         status = "pending_hr";
     }
 
-    // Attendance dates to auto-mark if CEO self-approved
+    // Attendance dates to auto-mark if CEO self-approved (using TZ-safe UTC date iteration)
     let attendanceDates = [];
     if (isSelfApprovalCEO) {
-        const cur = new Date(startDate);
-        const end = new Date(endDate);
+        const weekendSet = new Set(workspace?.attendance?.weekendDays ?? [0, 6]);
+        const holidaySet = new Set((workspace?.attendance?.holidays || []).map((h) => h.date));
+        const [sy, sm, sd] = startDate.split("-").map(Number);
+        const [ey, em, ed] = endDate.split("-").map(Number);
+        const cur = new Date(Date.UTC(sy, sm - 1, sd));
+        const end = new Date(Date.UTC(ey, em - 1, ed));
+        const allRange = [];
         while (cur <= end) {
-            attendanceDates.push(cur.toISOString().slice(0, 10));
-            cur.setDate(cur.getDate() + 1);
+            const ds = cur.toISOString().slice(0, 10);
+            allRange.push(ds);
+            if (!weekendSet.has(cur.getUTCDay()) && !holidaySet.has(ds)) {
+                attendanceDates.push(ds);
+            }
+            cur.setUTCDate(cur.getUTCDate() + 1);
+        }
+        if (attendanceDates.length === 0 && allRange.length > 0) {
+            attendanceDates = [allRange[0]];
         }
     }
 
@@ -1157,8 +1185,11 @@ export async function createLeaveRequest(userId, body) {
             });
 
             const hrUsers = await User.find({
-                workspace: workspace._id,
-                role: { $in: ["HR Manager", "HR Generalist", "HR"] },
+                workspaceId: workspace._id,
+                $or: [
+                    { systemRole: "HR" },
+                    { role: { $in: ["HR Manager", "HR Generalist", "HR"] } },
+                ],
             }).lean();
             for (const hr of hrUsers) {
                 if (hr.email) {
@@ -1177,41 +1208,38 @@ export async function createLeaveRequest(userId, body) {
                 }
             }
 
-            // 2. Notify CEO (in-app and email) only if CEO authority is enabled OR no HR exists
-            const shouldNotifyCeo = workspace.ceoFullControlWithHr !== false || hrUsers.length === 0;
-            if (shouldNotifyCeo) {
-                const ceoUsers = await User.find({
-                    $or: [
-                        { _id: workspace.owner },
-                        { role: "Founder / CEO" },
-                        { role: "Administrator" },
-                    ],
-                }).lean();
+            // 2. Notify CEO (in-app and email) scoped strictly to this workspace
+            const ceoUsers = await User.find({
+                $or: [
+                    { _id: workspace.owner },
+                    { workspaceId: workspace._id, role: { $in: ["Founder / CEO", "Administrator"] } },
+                    { workspaceId: workspace._id, systemRole: "Admin" },
+                ],
+            }).lean();
 
-                for (const ceo of ceoUsers) {
-                    await createNotification({
-                        workspaceId: workspace._id,
-                        recipientId: ceo._id,
-                        title: "Executive Review: Manager Leave Request",
-                        message: `${applicantName} (Manager) submitted ${itemTypeLabel} (${datesLabel}) awaiting executive verification.`,
-                        type: "leave_request",
-                        link: "/leave",
-                        metadata: { leaveId: leave._id.toString(), employeeName: applicantName, managerRequest: true },
-                    });
-                    if (ceo.email) {
-                        sendNewLeaveRequestEmail({
-                            to: ceo.email,
-                            hrName: ceo.fullName || "CEO",
-                            applicantName,
-                            applicantRole: "Manager",
-                            department: targetEmployee.department,
-                            leaveType: leave.leaveType.toUpperCase(),
-                            dates: datesLabel,
-                            totalDays,
-                            reason,
-                            companyName: workspace.companyName,
-                        }).catch(() => {});
-                    }
+            for (const ceo of ceoUsers) {
+                await createNotification({
+                    workspaceId: workspace._id,
+                    recipientId: ceo._id,
+                    title: "Executive Review: Manager Leave Request",
+                    message: `${applicantName} (Manager) submitted ${itemTypeLabel} (${datesLabel}) awaiting executive verification.`,
+                    type: "leave_request",
+                    link: "/leave",
+                    metadata: { leaveId: leave._id.toString(), employeeName: applicantName, managerRequest: true },
+                });
+                if (ceo.email) {
+                    sendNewLeaveRequestEmail({
+                        to: ceo.email,
+                        hrName: ceo.fullName || "CEO",
+                        applicantName,
+                        applicantRole: "Manager",
+                        department: targetEmployee.department,
+                        leaveType: leave.leaveType.toUpperCase(),
+                        dates: datesLabel,
+                        totalDays,
+                        reason,
+                        companyName: workspace.companyName,
+                    }).catch(() => {});
                 }
             }
         } else if (status === "pending_hr") {
@@ -1229,8 +1257,11 @@ export async function createLeaveRequest(userId, body) {
             });
 
             const hrUsers = await User.find({
-                workspace: workspace._id,
-                role: { $in: ["HR Manager", "HR Generalist", "HR"] },
+                workspaceId: workspace._id,
+                $or: [
+                    { systemRole: "HR" },
+                    { role: { $in: ["HR Manager", "HR Generalist", "HR"] } },
+                ],
             }).lean();
             for (const hr of hrUsers) {
                 if (hr.email) {
@@ -1249,12 +1280,12 @@ export async function createLeaveRequest(userId, body) {
                 }
             }
         } else if (status === "pending_ceo") {
-            // "The leaves reqeust by HR should come to CEO's not HR"
+            // "The leaves reqeust by HR should come to CEO's not HR" — scoped strictly to this workspace
             const ceoUsers = await User.find({
                 $or: [
                     { _id: workspace.owner },
-                    { role: "Founder / CEO" },
-                    { role: "Administrator" },
+                    { workspaceId: workspace._id, role: { $in: ["Founder / CEO", "Administrator"] } },
+                    { workspaceId: workspace._id, systemRole: "Admin" },
                 ],
             }).lean();
 
@@ -1308,9 +1339,15 @@ export async function forwardLeaveRequestByManager(userId, requestId, body = {})
         throw ApiError.badRequest(`Cannot forward leave request currently in status '${leave.status}'`);
     }
 
-    // Ensure caller is the manager of this employee, or CEO/HR
-    if (!isCEO && !isHR && !isManager) {
-        throw ApiError.forbidden("Only managers or HR can verify and forward employee leave requests");
+    // Ensure caller is CEO, HR, or the employee's reporting manager
+    if (!isCEO && !isHR) {
+        if (!isManager) {
+            throw ApiError.forbidden("Only managers or HR can verify and forward employee leave requests");
+        }
+        const targetEmp = await Employee.findById(leave.employee).lean();
+        if (!targetEmp || !isEmployeeDirectReport(targetEmp, user, callerEmployee)) {
+            throw ApiError.forbidden("Managers can only forward leave requests for their direct reports");
+        }
     }
 
     const comments = String(body.comments || body.notes || "").trim();
@@ -1363,7 +1400,7 @@ export async function forwardLeaveRequestByManager(userId, requestId, body = {})
  * Manager rejects an employee's leave request.
  */
 export async function rejectLeaveRequestByManager(userId, requestId, body = {}) {
-    const { workspace, user, isCEO, isHR, isManager } = await getCallerContext(userId);
+    const { workspace, user, callerEmployee, isCEO, isHR, isManager } = await getCallerContext(userId);
 
     const leave = await LeaveRequest.findOne({
         _id: requestId,
@@ -1371,8 +1408,18 @@ export async function rejectLeaveRequestByManager(userId, requestId, body = {}) 
     });
     if (!leave) throw ApiError.notFound("Leave request not found");
 
-    if (!isCEO && !isHR && !isManager) {
-        throw ApiError.forbidden("Only managers can review this request");
+    if (!["pending_manager", "pending"].includes(leave.status)) {
+        throw ApiError.badRequest(`Cannot decline leave request currently in status '${leave.status}'`);
+    }
+
+    if (!isCEO && !isHR) {
+        if (!isManager) {
+            throw ApiError.forbidden("Only managers can review this request");
+        }
+        const targetEmp = await Employee.findById(leave.employee).lean();
+        if (!targetEmp || !isEmployeeDirectReport(targetEmp, user, callerEmployee)) {
+            throw ApiError.forbidden("Managers can only decline leave requests for their direct reports");
+        }
     }
 
     const comments = String(body.comments || body.reason || "Declined by team manager.").trim();
@@ -1437,16 +1484,8 @@ export async function reviewLeaveRequest(userId, requestId, { status, reviewerCo
 
     // HR cannot approve or reject leaves intended for CEO (e.g. HR's own leaves)
     const isHrOwnLeave = Boolean(leave.status === "pending_ceo" || leave.stage === "ceo_review" || (!leave.appliedOnBehalf && leave.appliedByRole === "HR"));
-    if (isHrOwnLeave) {
-        if (!isCEO) {
-            throw ApiError.forbidden("HR leaves can only be verified and approved or rejected by the CEO");
-        }
-    } else if (isCEO && !isHR && workspace.ceoFullControlWithHr === false) {
-        const { checkWorkspaceHasHR } = await import("../workspace/workspace.service.js");
-        const hasHR = await checkWorkspaceHasHR(workspace._id, workspace.owner);
-        if (hasHR) {
-            throw ApiError.forbidden("HR delegation is active and CEO operational override is disabled. Operational actions are managed by HR.");
-        }
+    if (isHrOwnLeave && !isCEO) {
+        throw ApiError.forbidden("HR leaves can only be verified and approved or rejected by the CEO");
     }
 
     // Non-CEO cannot approve or reject their own leaves
@@ -1474,13 +1513,27 @@ export async function reviewLeaveRequest(userId, requestId, { status, reviewerCo
     // -------------------------------------------------------------
     let markedDates = [];
     if (status === "approved") {
-        const cur = new Date(leave.startDate);
-        const end = new Date(leave.endDate);
+        const weekendSet = new Set(workspace?.attendance?.weekendDays ?? [0, 6]);
+        const holidaySet = new Set((workspace?.attendance?.holidays || []).map((h) => h.date));
+        const [sy, sm, sd] = leave.startDate.split("-").map(Number);
+        const [ey, em, ed] = leave.endDate.split("-").map(Number);
+        const cur = new Date(Date.UTC(sy, sm - 1, sd));
+        const end = new Date(Date.UTC(ey, em - 1, ed));
+        const allRange = [];
 
         while (cur <= end) {
-            const dateStr = cur.toISOString().slice(0, 10);
-            markedDates.push(dateStr);
+            const ds = cur.toISOString().slice(0, 10);
+            allRange.push(ds);
+            if (!weekendSet.has(cur.getUTCDay()) && !holidaySet.has(ds)) {
+                markedDates.push(ds);
+            }
+            cur.setUTCDate(cur.getUTCDate() + 1);
+        }
+        if (markedDates.length === 0 && allRange.length > 0) {
+            markedDates = [allRange[0]];
+        }
 
+        for (const dateStr of markedDates) {
             await AttendanceRecord.findOneAndUpdate(
                 {
                     workspace: workspace._id,
@@ -1492,13 +1545,15 @@ export async function reviewLeaveRequest(userId, requestId, { status, reviewerCo
                         status: "on-leave",
                         source: "manual",
                         markedBy: userId,
+                        shortHours: 0,
+                        deductionAmount: 0,
+                        earnedSalary: 0,
+                        salaryDeductionApplied: false,
                         note: `Approved ${leave.category === "timeoff" ? "time-off" : leave.leaveType + " leave"} by ${leave.reviewerName}`,
                     },
                 },
                 { upsert: true, new: true }
             );
-
-            cur.setDate(cur.getDate() + 1);
         }
 
         leave.attendanceMarked = true;
@@ -1645,8 +1700,9 @@ export async function resubmitLeaveRequest(userId, requestId, body) {
     const leaveType = body.leaveType || oldLeave.leaveType;
     const category = body.category || oldLeave.category || "leave";
     const isHalfDay = body.isHalfDay !== undefined ? Boolean(body.isHalfDay) : oldLeave.isHalfDay;
+    const isShortDay = body.isShortDay !== undefined ? Boolean(body.isShortDay) : oldLeave.isShortDay;
     const halfDayPeriod = isHalfDay ? body.halfDayPeriod || oldLeave.halfDayPeriod || "first_half" : null;
-    const totalDays = calculateDaysBetween(startDate, endDate, isHalfDay);
+    const totalDays = calculateDaysBetween(startDate, endDate, isHalfDay, isShortDay);
 
     const isCallerTheManager = isManager && (
         oldLeave.appliedOnBehalf ||
@@ -2077,7 +2133,7 @@ export async function cancelApprovedLeaveInternal(workspace, leave, reviewerUser
         );
     }
 
-    const daysToRefund = datesToCancel.length * (leave.isHalfDay ? 0.5 : 1);
+    const daysToRefund = datesToCancel.length * (leave.isShortDay ? 0.25 : leave.isHalfDay ? 0.5 : 1);
     const remainingActiveDates = activeDates.filter((d) => !datesToCancel.includes(d));
     const remainingDays = Math.max(0, (leave.totalDays || activeDates.length) - daysToRefund);
 

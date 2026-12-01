@@ -19,7 +19,7 @@ async function buildRows(workspace, query, userId = null) {
     if (userId) {
         const { caller, callerEmployee, isManager } = await getCallerRoleContext(userId, workspace);
         if (isManager) {
-            const teamFilter = buildManagerDirectReportsMongoFilter(workspace._id, caller, callerEmployee, { includeSelf: true });
+            const teamFilter = buildManagerDirectReportsMongoFilter(workspace._id, caller, callerEmployee, { includeSelf: false });
             const teamEmployees = await Employee.find(teamFilter).select("_id").lean();
             filter.employee = { $in: teamEmployees.map((e) => e._id) };
         }
