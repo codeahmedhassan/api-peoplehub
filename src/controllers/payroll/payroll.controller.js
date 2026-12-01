@@ -27,6 +27,7 @@ import {
     updateSalaryStructure,
     deleteSalaryStructure,
     buildBatchCurrencyBreakdown,
+    exportPayrollData,
 } from "../../services/payroll/payroll.service.js";
 import { Employee } from "../../model/employee/employee.model.js";
 import { PayrollBatch } from "../../model/payroll/payrollBatch.model.js";
@@ -349,4 +350,12 @@ export const deleteSalaryStructureController = asyncHandler(async (req, res) => 
     const { id } = req.params;
     const result = await deleteSalaryStructure(workspace._id, id);
     return res.status(200).json(new ApiResponse(200, result, "Salary structure deleted successfully"));
+});
+
+export const exportPayrollController = asyncHandler(async (req, res) => {
+    const workspace = await getWorkspaceOrThrow(req.userId);
+    const { buffer, contentType, filename } = await exportPayrollData(workspace._id, req.query);
+    res.setHeader("Content-Type", contentType);
+    res.setHeader("Content-Disposition", `attachment; filename="${filename}"`);
+    return res.send(buffer);
 });

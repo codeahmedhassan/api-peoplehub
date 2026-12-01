@@ -60,6 +60,20 @@ async function resolveEmployeeFilter(workspaceId, query) {
         empFilter.department = query.department;
         any = true;
     }
+    if (query.branch) {
+        const escapedBranch = query.branch.trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        const branchRx = new RegExp(`^${escapedBranch}$`, "i");
+        empFilter.$and = [...(empFilter.$and || []), { $or: [{ branch: branchRx }, { workLocation: branchRx }] }];
+        any = true;
+    }
+    if (query.employmentType) {
+        empFilter.employmentType = query.employmentType;
+        any = true;
+    }
+    if (query.workArrangement) {
+        empFilter.workArrangement = query.workArrangement;
+        any = true;
+    }
     if (query.q) {
         const rx = new RegExp(
             query.q.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"),
@@ -209,7 +223,7 @@ export async function listAttendance(userId, query) {
 
     const [records, total] = await Promise.all([
         AttendanceRecord.find(filter)
-            .populate("employee", "firstName lastName employeeId avatar department designation workLocation joiningDate createdAt")
+            .populate("employee", "firstName lastName employeeId avatar department designation branch workLocation joiningDate createdAt")
             .populate("markedBy", "fullName")
             .sort({ date: -1, createdAt: -1 })
             .skip(skip)

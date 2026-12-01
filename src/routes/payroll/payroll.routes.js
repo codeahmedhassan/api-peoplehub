@@ -27,6 +27,7 @@ import {
     createSalaryStructureController,
     updateSalaryStructureController,
     deleteSalaryStructureController,
+    exportPayrollController,
 } from "../../controllers/payroll/payroll.controller.js";
 
 const router = Router();
@@ -55,6 +56,7 @@ router.get("/frequency-alerts", requirePermission("payroll", "view"), getPayroll
 router.get("/batches", requirePermission("payroll", "view"), getBatchesController);
 router.get("/batches/month/:month", requirePermission("payroll", "view"), getBatchByMonthController);
 router.get("/batches/:id", requirePermission("payroll", "view"), getBatchByIdController);
+router.get("/export", requirePermission("payroll", "view"), exportPayrollController);
 router.get("/attendance-adjustments", requirePermission("payroll", "view"), getAttendanceAdjustmentsController);
 router.post("/batches/generate", requirePermission("payroll", "process"), generateBatchController);
 router.post("/adjustments", requirePermission("payroll", "process"), saveAdjustmentsController);

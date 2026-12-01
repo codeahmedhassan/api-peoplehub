@@ -458,12 +458,28 @@ export const bulkImportEmployeesController = asyncHandler(async (req, res) => {
 });
 
 export const exportEmployeesController = asyncHandler(async (req, res) => {
-    const { format, department, branch, status, q } = req.query;
+    const {
+        format,
+        department,
+        branch,
+        status,
+        employmentType,
+        workArrangement,
+        systemRole,
+        reportingManager,
+        includeSalary,
+        q,
+    } = req.query;
     const { buffer, contentType, filename } = await exportEmployees(req.userId, {
         format,
         department,
         branch,
         status,
+        employmentType,
+        workArrangement,
+        systemRole,
+        reportingManager,
+        includeSalary,
         q,
     });
     res.setHeader("Content-Type", contentType);

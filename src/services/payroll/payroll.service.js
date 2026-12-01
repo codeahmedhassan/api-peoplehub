@@ -14,6 +14,7 @@ import { resolvePlanConfig } from "../workspace/plan.service.js";
 import { ApiError } from "../../utils/ApiError.js";
 import { evaluateSafeArithmetic } from "../../utils/security.js";
 import { getDateInTimezone } from "../../utils/timezone.js";
+import { buildCsvBuffer, buildXlsxBuffer, sanitizeFilenameSlug } from "../../utils/export.js";
 
 // -------------------------------------------------------------------
 // Standard Seed Components for New Workspaces
@@ -1409,7 +1410,7 @@ export async function getBatches(workspaceId) {
         PayrollBatch.find({ workspace: workspaceId })
             .populate({
                 path: "entries.employee",
-                select: "workEmail personalEmail loginEmail linkedUser avatar salaryCurrency currency",
+                select: "workEmail personalEmail loginEmail linkedUser avatar salaryCurrency currency branch workLocation taxIdentifier nationalId employmentType",
                 populate: { path: "linkedUser", select: "email" },
             })
             .lean(),
@@ -1437,7 +1438,7 @@ export async function getBatchByMonth(workspaceId, month, payFrequency) {
         PayrollBatch.find(filter)
             .populate({
                 path: "entries.employee",
-                select: "workEmail personalEmail loginEmail linkedUser avatar salaryCurrency currency",
+                select: "workEmail personalEmail loginEmail linkedUser avatar salaryCurrency currency branch workLocation taxIdentifier nationalId employmentType",
                 populate: { path: "linkedUser", select: "email" },
             })
             .lean(),
@@ -1462,7 +1463,7 @@ export async function getBatchById(workspaceId, batchId) {
         PayrollBatch.findOne({ _id: batchId, workspace: workspaceId })
             .populate({
                 path: "entries.employee",
-                select: "workEmail personalEmail loginEmail linkedUser avatar salaryCurrency currency",
+                select: "workEmail personalEmail loginEmail linkedUser avatar salaryCurrency currency branch workLocation taxIdentifier nationalId employmentType",
                 populate: { path: "linkedUser", select: "email" },
             })
             .lean(),
@@ -2103,5 +2104,291 @@ export async function getAttendanceAdjustments(workspaceId, month) {
         adjustments,
         month,
         workingDays: effectiveWorkingDays,
+    };
+}
+
+/**
+ * Export payroll report or processing breakdown to CSV or XLSX,
+ * supporting branch, department, currency, paymentStatus, payFrequency, and search filters.
+ */
+export async function exportPayrollData(workspaceId, query = {}) {
+    const workspace = await Workspace.findById(workspaceId).select("companyName currency subscription plan").lean();
+    if (!workspace) throw ApiError.notFound("Workspace not found");
+
+    const wsCurrency = (workspace.currency || "PKR").toUpperCase();
+    const isFreePlan = resolvePlanConfig(workspace.subscription || workspace.plan).isFree;
+    const month = String(query.month || new Date().toISOString().slice(0, 7)).trim();
+    const reportType = String(query.reportType || "register").trim().toLowerCase();
+    const payFrequency = String(query.payFrequency || "All").trim();
+    const format = String(query.format || "csv").trim().toLowerCase();
+    const source = String(query.source || "reports").trim().toLowerCase();
+
+    if (source === "reports" && isFreePlan && ["tax", "social_security", "pf", "bank"].includes(reportType)) {
+        throw ApiError.forbidden("Upgrade to a Paid Plan to export statutory schedules and bank advice.");
+    }
+
+    let rawRecords = [];
+    const batch = await getBatchByMonth(workspaceId, month, payFrequency);
+
+    if (batch && Array.isArray(batch.entries) && batch.entries.length > 0) {
+        rawRecords = batch.entries.map((e, i) => {
+            const empDoc = e.employee && typeof e.employee === "object" ? e.employee : null;
+            const bName = e.bankAccountDetails?.bankName;
+            const accNum = e.bankAccountDetails?.accountNumber;
+            const findAmt = (list, codes) =>
+                (list || []).find((item) => codes.includes(item.code))?.amount || 0;
+
+            return {
+                employeeId: e.employeeId || `EMP-${i + 1}`,
+                employeeName: e.employeeName || "Staff Member",
+                branch: e.branch || empDoc?.branch || empDoc?.workLocation || "Head Office",
+                department: e.department || "General",
+                designation: e.designation || "",
+                employmentType: empDoc?.employmentType || "",
+                payFrequency: batch.payFrequency || "Monthly",
+                currency: String(e.currency || empDoc?.salaryCurrency || empDoc?.currency || wsCurrency).toUpperCase(),
+                nationalId: empDoc?.taxIdentifier || empDoc?.nationalId || "—",
+                workingDays: e.workingDays ?? 30,
+                presentDays: e.presentDays ?? 0,
+                unpaidDays: e.unpaidDays ?? 0,
+                paidLeaveDays: e.paidLeaveDays ?? 0,
+                overtimeHours: e.overtimeHours ?? 0,
+                basicSalary: Number(e.basicSalary || 0),
+                totalEarnings: Number(e.totalEarnings || 0),
+                grossSalary: Number(e.grossSalary || 0),
+                totalDeductions: Number(e.totalDeductions || 0),
+                netSalary: Number(e.netSalary || 0),
+                costToCompany: Number(e.costToCompany || e.grossSalary || 0),
+                taxableIncome: Number(e.taxableIncome || 0),
+                incomeTax: findAmt(e.deductions, ["TAX"]),
+                socialSecurityEmp: findAmt(e.deductions, ["EOBI_EMP", "SS_EMP"]),
+                socialSecurityOrg: findAmt(e.employerContributions, ["EOBI_ORG", "SS_ORG"]),
+                pfEmployee: findAmt(e.deductions, ["PF_EMP"]),
+                pfEmployer: findAmt(e.employerContributions, ["PF_ORG"]),
+                bankName: !bName || bName === "NILL" ? "Not Configured" : bName,
+                accountNumber: !accNum || accNum === "Pending Setup" ? "Not Configured" : accNum,
+                accountTitle: e.bankAccountDetails?.accountTitle || e.employeeName || "",
+                paymentStatus: e.paymentStatus || "pending",
+            };
+        });
+    } else {
+        const [employees, components] = await Promise.all([
+            Employee.find({
+                workspace: workspaceId,
+                isDeleted: { $ne: true },
+                employmentStatus: { $nin: ["Terminated", "Resigned"] },
+            }).lean(),
+            getComponents(workspaceId),
+        ]);
+
+        rawRecords = employees.map((emp, i) => {
+            const basic = Number(emp.salaryAmount ?? emp.basicSalary ?? 0) || 0;
+            const calc = calculateEmployeePayroll(components, {
+                employee: emp,
+                basicSalary: basic,
+                workingDays: 30,
+                monthBaseDays: 30,
+                unpaidDays: 0,
+                overtimeHours: 0,
+            });
+            const findAmt = (list, codes) =>
+                (list || []).find((item) => codes.includes(item.code))?.amount || 0;
+            const bName = emp.bankName;
+            const accNum = emp.bankAccountNumber;
+            const empName = `${emp.firstName || ""} ${emp.lastName || ""}`.trim() || emp.preferredName || "Staff Member";
+
+            return {
+                employeeId: emp.employeeId || `EMP-${i + 1}`,
+                employeeName: empName,
+                branch: emp.branch || emp.workLocation || "Head Office",
+                department: emp.department || "General",
+                designation: emp.designation || "",
+                employmentType: emp.employmentType || "",
+                payFrequency: emp.payFrequency || "Monthly",
+                currency: String(emp.salaryCurrency || emp.currency || wsCurrency).toUpperCase(),
+                nationalId: emp.taxIdentifier || emp.nationalId || "—",
+                workingDays: 30,
+                presentDays: 30,
+                unpaidDays: 0,
+                paidLeaveDays: 0,
+                overtimeHours: 0,
+                basicSalary: calc.basicSalary,
+                totalEarnings: calc.totalEarnings,
+                grossSalary: calc.grossSalary,
+                totalDeductions: calc.totalDeductions,
+                netSalary: calc.netSalary,
+                costToCompany: calc.costToCompany,
+                taxableIncome: calc.taxableIncome,
+                incomeTax: findAmt(calc.deductions, ["TAX"]),
+                socialSecurityEmp: findAmt(calc.deductions, ["EOBI_EMP", "SS_EMP"]),
+                socialSecurityOrg: findAmt(calc.employerContributions, ["EOBI_ORG", "SS_ORG"]),
+                pfEmployee: findAmt(calc.deductions, ["PF_EMP"]),
+                pfEmployer: findAmt(calc.employerContributions, ["PF_ORG"]),
+                bankName: !bName || bName === "NILL" ? "Not Configured" : bName,
+                accountNumber: !accNum || accNum === "Pending Setup" ? "Not Configured" : accNum,
+                accountTitle: empName,
+                paymentStatus: "draft",
+            };
+        });
+    }
+
+    let filtered = rawRecords;
+    if (query.branch && query.branch !== "all") {
+        const target = String(query.branch).trim().toLowerCase();
+        filtered = filtered.filter((r) => String(r.branch || "").trim().toLowerCase() === target);
+    }
+    if (query.department && query.department !== "all") {
+        const target = String(query.department).trim().toLowerCase();
+        filtered = filtered.filter((r) => String(r.department || "").trim().toLowerCase() === target);
+    }
+    if (query.currency && query.currency !== "all") {
+        const target = String(query.currency).trim().toUpperCase();
+        filtered = filtered.filter((r) => String(r.currency || "").toUpperCase() === target);
+    }
+    if (query.paymentStatus && query.paymentStatus !== "all") {
+        const target = String(query.paymentStatus).trim().toLowerCase();
+        filtered = filtered.filter((r) => String(r.paymentStatus || "").toLowerCase() === target);
+    }
+    if (query.q && String(query.q).trim()) {
+        const needle = String(query.q).trim().toLowerCase();
+        filtered = filtered.filter((r) =>
+            `${r.employeeName} ${r.employeeId} ${r.department} ${r.branch}`.toLowerCase().includes(needle)
+        );
+    }
+    filtered.sort((a, b) => a.employeeName.localeCompare(b.employeeName));
+
+    let rows = [];
+    let fallbackHeaders = [];
+    let sheetName = "Payroll";
+
+    switch (reportType) {
+        case "tax":
+            sheetName = "Income Tax";
+            fallbackHeaders = ["Employee ID", "Name", "Branch", "Department", "National / Tax ID", "Currency", "Gross Salary", "Taxable Income", "Tax Withheld"];
+            rows = filtered.map((r) => ({
+                "Employee ID": r.employeeId,
+                "Name": r.employeeName,
+                "Branch": r.branch,
+                "Department": r.department,
+                "National / Tax ID": r.nationalId,
+                "Currency": r.currency,
+                "Gross Salary": r.grossSalary,
+                "Taxable Income": r.taxableIncome,
+                "Tax Withheld": r.incomeTax,
+            }));
+            break;
+        case "social_security":
+            sheetName = "Social Security";
+            fallbackHeaders = ["Employee ID", "Name", "Branch", "Department", "National / Tax ID", "Currency", "Employee Share", "Employer Share", "Total Statutory Deposit"];
+            rows = filtered.map((r) => ({
+                "Employee ID": r.employeeId,
+                "Name": r.employeeName,
+                "Branch": r.branch,
+                "Department": r.department,
+                "National / Tax ID": r.nationalId,
+                "Currency": r.currency,
+                "Employee Share": r.socialSecurityEmp,
+                "Employer Share": r.socialSecurityOrg,
+                "Total Statutory Deposit": r.socialSecurityEmp + r.socialSecurityOrg,
+            }));
+            break;
+        case "pf":
+            sheetName = "Provident Fund";
+            fallbackHeaders = ["Employee ID", "Name", "Branch", "Department", "Currency", "Base Salary", "Staff Deduction", "Employer Match", "Total PF Fund"];
+            rows = filtered.map((r) => ({
+                "Employee ID": r.employeeId,
+                "Name": r.employeeName,
+                "Branch": r.branch,
+                "Department": r.department,
+                "Currency": r.currency,
+                "Base Salary": r.basicSalary,
+                "Staff Deduction": r.pfEmployee,
+                "Employer Match": r.pfEmployer,
+                "Total PF Fund": r.pfEmployee + r.pfEmployer,
+            }));
+            break;
+        case "bank":
+            sheetName = "Bank Transfer Advice";
+            fallbackHeaders = ["Employee ID", "Account Title", "Branch", "Department", "Bank Name", "Account Number", "Currency", "Net Amount", "Payment Status", "Period"];
+            rows = filtered.map((r) => ({
+                "Employee ID": r.employeeId,
+                "Account Title": r.accountTitle,
+                "Branch": r.branch,
+                "Department": r.department,
+                "Bank Name": r.bankName,
+                "Account Number": r.accountNumber,
+                "Currency": r.currency,
+                "Net Amount": r.netSalary,
+                "Payment Status": r.paymentStatus,
+                "Period": month,
+            }));
+            break;
+        case "processing":
+            sheetName = "Payroll Breakdown";
+            fallbackHeaders = [
+                "Employee ID", "Employee Name", "Branch", "Department", "Designation",
+                "Working Days", "Present Days", "Unpaid Days", "Paid Leave Days", "Overtime Hours",
+                "Currency", "Basic Salary", "Total Earnings", "Gross Salary", "Total Deductions",
+                "Net Payout", "Cost To Company", "Payment Status",
+            ];
+            rows = filtered.map((r) => ({
+                "Employee ID": r.employeeId,
+                "Employee Name": r.employeeName,
+                "Branch": r.branch,
+                "Department": r.department,
+                "Designation": r.designation,
+                "Working Days": r.workingDays,
+                "Present Days": r.presentDays,
+                "Unpaid Days": r.unpaidDays,
+                "Paid Leave Days": r.paidLeaveDays,
+                "Overtime Hours": r.overtimeHours,
+                "Currency": r.currency,
+                "Basic Salary": r.basicSalary,
+                "Total Earnings": r.totalEarnings,
+                "Gross Salary": r.grossSalary,
+                "Total Deductions": r.totalDeductions,
+                "Net Payout": r.netSalary,
+                "Cost To Company": r.costToCompany,
+                "Payment Status": r.paymentStatus,
+            }));
+            break;
+        default:
+            sheetName = "Payroll Register";
+            fallbackHeaders = ["Employee ID", "Name", "Branch", "Department", "Currency", "Basic", "Gross", "Deductions", "Net Pay", "Payment Status"];
+            rows = filtered.map((r) => ({
+                "Employee ID": r.employeeId,
+                "Name": r.employeeName,
+                "Branch": r.branch,
+                "Department": r.department,
+                "Currency": r.currency,
+                "Basic": r.basicSalary,
+                "Gross": r.grossSalary,
+                "Deductions": r.totalDeductions,
+                "Net Pay": r.netSalary,
+                "Payment Status": r.paymentStatus,
+            }));
+            break;
+    }
+
+    const companySlug = sanitizeFilenameSlug(workspace.companyName, "Organization");
+    const scopeParts = [
+        query.branch && query.branch !== "all" ? sanitizeFilenameSlug(query.branch) : "",
+        query.department && query.department !== "all" ? sanitizeFilenameSlug(query.department) : "",
+    ].filter(Boolean);
+    const scopeSlug = scopeParts.length > 0 ? scopeParts.join("-") : "all";
+    const filename = `${companySlug}_Payroll_${reportType.toUpperCase()}_${scopeSlug}_${month}.${format === "xlsx" ? "xlsx" : "csv"}`;
+
+    if (format === "xlsx") {
+        return {
+            buffer: buildXlsxBuffer(rows, sheetName, fallbackHeaders),
+            contentType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            filename,
+        };
+    }
+
+    return {
+        buffer: buildCsvBuffer(rows, fallbackHeaders),
+        contentType: "text/csv; charset=utf-8",
+        filename,
     };
 }

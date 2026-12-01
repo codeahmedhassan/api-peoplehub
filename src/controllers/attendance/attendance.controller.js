@@ -17,6 +17,7 @@ import {
     exportAttendanceCsv,
     exportAttendanceXlsx,
 } from "../../services/attendance/attendance-export.service.js";
+import { sanitizeFilenameSlug } from "../../utils/export.js";
 import { Workspace } from "../../model/workspace/workspace.model.js";
 import { eventEngine } from "../../services/observability/eventEngine.service.js";
 
@@ -68,7 +69,12 @@ export const markAttendanceController = asyncHandler(async (req, res) => {
 export const exportController = asyncHandler(async (req, res) => {
     const q = req.validatedQuery ?? req.query;
     const format = q.format === "xlsx" ? "xlsx" : "csv";
-    const filename = `attendance-${q.from}-to-${q.to}.${format}`;
+    const slugParts = [
+        q.branch && q.branch !== "all" ? sanitizeFilenameSlug(q.branch) : "",
+        q.department && q.department !== "all" ? sanitizeFilenameSlug(q.department) : "",
+    ].filter(Boolean);
+    const scopeSlug = slugParts.length > 0 ? slugParts.join("-") : "all";
+    const filename = `attendance-${scopeSlug}-${q.from}-to-${q.to}.${format}`;
 
     if (format === "xlsx") {
         const buf = await exportAttendanceXlsx(req.userId, q);

@@ -20,6 +20,7 @@ import {
     getLeaveTypesCatalogController,
     addCustomLeaveTypeController,
     deleteCustomLeaveTypeController,
+    exportLeaveRequestsController,
 } from "../../controllers/leave/leave.controller.js";
 
 const router = Router();
@@ -33,6 +34,7 @@ router.delete("/custom-types/:key", deleteCustomLeaveTypeController);
 
 router.get("/summary", getLeaveSummaryController);
 router.get("/requests", listLeaveRequestsController);
+router.get("/export", exportLeaveRequestsController);
 router.post("/requests", createLeaveRequestController);
 router.get("/team-members", getTeamMembersController);
 router.get("/calendar", getLeaveCalendarController);

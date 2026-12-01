@@ -13,6 +13,7 @@ import {
 import { ApiError } from "../../utils/ApiError.js";
 import { getDateInTimezone } from "../../utils/timezone.js";
 import { escapeRegex as escapeRegexInput } from "../../utils/security.js";
+import { buildCsvBuffer, buildXlsxBuffer, matchesEmployeeBranch, sanitizeFilenameSlug } from "../../utils/export.js";
 import { buildManagerDirectReportsMongoFilter, isEmployeeDirectReport } from "../employee/employee.service.js";
 import {
     DEFAULT_LEAVE_TYPES,
@@ -2444,5 +2445,118 @@ export async function getLeaveTypesCatalog(userId) {
             timeoffPerEmployee: workspace.attendance?.timeoffPerEmployee ?? 10,
             leavePolicyMode: workspace.attendance?.leavePolicyMode || "detailed",
         },
+    };
+}
+
+/**
+ * Export leave & time-off requests to CSV or XLSX with branch, department, status, category, and date filters.
+ */
+export async function exportLeaveRequests(userId, query = {}) {
+    const { workspace, callerEmployee, isCEO, isHR, isManager } = await getCallerContext(userId);
+    const filter = { workspace: workspace._id };
+
+    if (!isCEO && !isHR) {
+        if (isManager && callerEmployee) {
+            const mgrFilter = buildManagerDirectReportsMongoFilter(workspace._id, null, callerEmployee, { includeSelf: true });
+            const teamEmps = await Employee.find(mgrFilter).select("_id").lean();
+            filter.employee = { $in: teamEmps.map((e) => e._id) };
+        } else if (callerEmployee) {
+            filter.employee = callerEmployee._id;
+        } else {
+            filter.user = userId;
+        }
+    }
+
+    if (query.status && query.status !== "all") {
+        filter.status = query.status;
+    }
+    if (query.category && query.category !== "all") {
+        filter.category = query.category;
+    }
+    if (query.leaveType && query.leaveType !== "all") {
+        filter.leaveType = query.leaveType;
+    }
+    if (query.from && query.to) {
+        filter.startDate = { $lte: query.to };
+        filter.endDate = { $gte: query.from };
+    } else if (query.from) {
+        filter.endDate = { $gte: query.from };
+    } else if (query.to) {
+        filter.startDate = { $lte: query.to };
+    }
+
+    let docs = await LeaveRequest.find(filter)
+        .populate("employee", "employeeId firstName lastName department designation branch workLocation")
+        .sort({ appliedAt: -1, createdAt: -1 })
+        .lean();
+
+    if (query.branch && query.branch !== "all") {
+        docs = docs.filter((d) => matchesEmployeeBranch(d.employee, query.branch));
+    }
+    if (query.department && query.department !== "all") {
+        const targetDept = String(query.department).trim().toLowerCase();
+        docs = docs.filter((d) => {
+            const dept = d.employee?.department || d.department || "";
+            return String(dept).trim().toLowerCase() === targetDept;
+        });
+    }
+    if (query.q && String(query.q).trim()) {
+        const needle = String(query.q).trim().toLowerCase();
+        docs = docs.filter((d) => {
+            const name = d.employee
+                ? `${d.employee.firstName || ""} ${d.employee.lastName || ""}`.trim()
+                : d.employeeName || "";
+            const code = d.employee?.employeeId || d.employeeCode || "";
+            const hay = `${name} ${code} ${d.reason || ""} ${d.leaveType || ""}`.toLowerCase();
+            return hay.includes(needle);
+        });
+    }
+
+    const rows = docs.map((d) => ({
+        EmployeeID: d.employee?.employeeId || d.employeeCode || "",
+        EmployeeName: d.employee
+            ? `${d.employee.firstName || ""} ${d.employee.lastName || ""}`.trim()
+            : d.employeeName || "",
+        Branch: d.employee?.branch || d.employee?.workLocation || "",
+        Department: d.employee?.department || d.department || "",
+        Designation: d.employee?.designation || d.designation || "",
+        Category: d.category === "timeoff" ? "Time-Off" : "Leave",
+        LeaveType: d.leaveType || "",
+        StartDate: d.startDate || "",
+        EndDate: d.endDate || "",
+        TotalDays: d.totalDays ?? 0,
+        Status: d.status || "",
+        Reason: d.reason || "",
+        AppliedAt: d.appliedAt ? new Date(d.appliedAt).toISOString().slice(0, 10) : "",
+        ReviewedBy: d.reviewerName || "",
+        ReviewerComments: d.reviewerComments || "",
+    }));
+
+    const fallbackHeaders = [
+        "EmployeeID", "EmployeeName", "Branch", "Department", "Designation",
+        "Category", "LeaveType", "StartDate", "EndDate", "TotalDays",
+        "Status", "Reason", "AppliedAt", "ReviewedBy", "ReviewerComments",
+    ];
+
+    const slugParts = [
+        query.branch && query.branch !== "all" ? sanitizeFilenameSlug(query.branch) : "",
+        query.department && query.department !== "all" ? sanitizeFilenameSlug(query.department) : "",
+    ].filter(Boolean);
+    const scopeSlug = slugParts.length > 0 ? slugParts.join("-") : "all";
+    const dateTag = new Date().toISOString().slice(0, 10);
+    const fmt = String(query.format || "csv").toLowerCase();
+
+    if (fmt === "xlsx") {
+        return {
+            buffer: buildXlsxBuffer(rows, "Leave Requests", fallbackHeaders),
+            contentType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            filename: `leave-export-${scopeSlug}-${dateTag}.xlsx`,
+        };
+    }
+
+    return {
+        buffer: buildCsvBuffer(rows, fallbackHeaders),
+        contentType: "text/csv; charset=utf-8",
+        filename: `leave-export-${scopeSlug}-${dateTag}.csv`,
     };
 }

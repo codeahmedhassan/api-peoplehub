@@ -17,6 +17,7 @@ import {
     getLeaveTypesCatalog,
     addCustomLeaveType,
     deleteCustomLeaveType,
+    exportLeaveRequests,
 } from "../../services/leave/leave.service.js";
 import { eventEngine } from "../../services/observability/eventEngine.service.js";
 
@@ -163,4 +164,11 @@ export const deleteCustomLeaveTypeController = asyncHandler(async (req, res) => 
     const { key } = req.params;
     const data = await deleteCustomLeaveType(req.userId, key);
     return res.status(200).json(new ApiResponse(200, data, "Custom leave type deleted successfully"));
+});
+
+export const exportLeaveRequestsController = asyncHandler(async (req, res) => {
+    const { buffer, contentType, filename } = await exportLeaveRequests(req.userId, req.query);
+    res.setHeader("Content-Type", contentType);
+    res.setHeader("Content-Disposition", `attachment; filename="${filename}"`);
+    return res.send(buffer);
 });

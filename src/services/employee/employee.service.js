@@ -23,7 +23,8 @@ import {
     decrementWorkspaceS3Storage,
     resolvePlanConfig,
 } from "../workspace/plan.service.js";
-import { escapeRegex as escapeRegexSafe, sanitizeCsvCell } from "../../utils/security.js";
+import { escapeRegex as escapeRegexSafe } from "../../utils/security.js";
+import { buildCsvBuffer, buildXlsxBuffer, sanitizeFilenameSlug } from "../../utils/export.js";
 import { encryptFile, decryptFile } from "../storage/document-crypto.service.js";
 import { uploadEncryptedBlob, deleteEncryptedBlob, getEncryptedBlob, getEmployeeDocumentPath } from "../storage/s3.service.js";
 import { createInviteToken } from "../../utils/inviteToken.js";
@@ -3492,7 +3493,21 @@ export async function bulkImportEmployees(userId, { fileBuffer, fileMime, fileNa
 /**
  * Export employees to CSV, XLSX, or JSON.
  */
-export async function exportEmployees(userId, { format = "csv", department, branch, status, q } = {}) {
+export async function exportEmployees(
+    userId,
+    {
+        format = "csv",
+        department,
+        branch,
+        status,
+        employmentType,
+        workArrangement,
+        systemRole,
+        reportingManager,
+        includeSalary = "true",
+        q,
+    } = {}
+) {
     const workspace = await getWorkspaceOrThrow(userId);
     const { caller, callerEmployee, isCEO, isHR, isManager } = await getCallerRoleContext(userId, workspace);
 
@@ -3506,28 +3521,50 @@ export async function exportEmployees(userId, { format = "csv", department, bran
         Object.assign(baseFilter, teamFilter);
     }
 
-    if (status) {
+    const andClauses = [];
+    if (status && status !== "all") {
         baseFilter.employmentStatus = status;
     }
-    if (department) {
-        baseFilter.department = department;
+    if (department && department !== "all") {
+        baseFilter.department = new RegExp(`^${escapeRegexSafe(String(department).trim())}$`, "i");
     }
-    if (branch) {
-        baseFilter.branch = branch;
+    if (branch && branch !== "all") {
+        const branchRx = new RegExp(`^${escapeRegexSafe(String(branch).trim())}$`, "i");
+        andClauses.push({ $or: [{ branch: branchRx }, { workLocation: branchRx }] });
+    }
+    if (employmentType && employmentType !== "all") {
+        baseFilter.employmentType = new RegExp(`^${escapeRegexSafe(String(employmentType).trim())}$`, "i");
+    }
+    if (workArrangement && workArrangement !== "all") {
+        baseFilter.workArrangement = new RegExp(`^${escapeRegexSafe(String(workArrangement).trim())}$`, "i");
+    }
+    if (systemRole && systemRole !== "all") {
+        baseFilter.systemRole = systemRole;
+    }
+    if (reportingManager && reportingManager !== "all") {
+        baseFilter.reportingManager = new RegExp(escapeRegexSafe(String(reportingManager).trim()), "i");
     }
     if (q) {
         const regex = new RegExp(escapeRegexSafe(q.trim()), "i");
-        baseFilter.$or = [
-            { firstName: regex },
-            { lastName: regex },
-            { employeeId: regex },
-            { loginEmail: regex },
-            { personalEmail: regex },
-        ];
+        andClauses.push({
+            $or: [
+                { firstName: regex },
+                { lastName: regex },
+                { employeeId: regex },
+                { loginEmail: regex },
+                { workEmail: regex },
+                { personalEmail: regex },
+                { designation: regex },
+            ],
+        });
+    }
+    if (andClauses.length > 0) {
+        baseFilter.$and = [...(baseFilter.$and || []), ...andClauses];
     }
 
     const employees = await Employee.find(baseFilter).sort({ createdAt: -1 }).lean();
     const isManagerUser = Boolean(isManager && !isCEO && !isHR);
+    const shouldIncludeSalary = includeSalary !== "false" && includeSalary !== false;
 
     const data = employees.map((emp) => {
         const basic = Number(emp.salaryAmount) || 0;
@@ -3536,75 +3573,73 @@ export async function exportEmployees(userId, { format = "csv", department, bran
             ? (emp.joiningDate instanceof Date ? emp.joiningDate.toISOString().slice(0, 10) : String(emp.joiningDate).slice(0, 10))
             : "";
 
-        return {
+        const row = {
             "Employee ID": emp.employeeId || "",
             "First Name": emp.firstName || "",
             "Last Name": emp.lastName || "",
-            "Email": emp.loginEmail || emp.personalEmail || "",
+            "Work Email": emp.workEmail || emp.loginEmail || "",
+            "Personal Email": emp.personalEmail || "",
             "Phone Number": emp.phone || "",
+            "Branch": emp.branch || emp.workLocation || "",
             "Department": emp.department || "",
             "Designation": emp.designation || "",
-            "Branch": emp.branch || emp.workLocation || "",
             "Employment Status": emp.employmentStatus || "Active",
             "Employment Type": emp.employmentType || "Full Time",
+            "Work Arrangement": emp.workArrangement || "",
+            "Work Schedule": emp.workSchedule || "",
             "Reporting Manager": emp.reportingManager || "",
             "System Role": emp.systemRole || "Employee",
-            "Basic Salary": basic,
-            "Gross Salary": Number(emp.grossSalary ?? basic) || basic,
-            "Net Salary": Number(emp.netSalary ?? basic) || basic,
-            "Currency": empCurrency,
-            "Pay Frequency": emp.payFrequency || "Monthly",
             "Joining Date": joiningDateStr,
-            "National ID": isManagerUser ? "HIDDEN" : (emp.nationalId || ""),
         };
+
+        if (shouldIncludeSalary) {
+            row["Basic Salary"] = basic;
+            row["Gross Salary"] = Number(emp.grossSalary ?? basic) || basic;
+            row["Net Salary"] = Number(emp.netSalary ?? basic) || basic;
+            row["Currency"] = empCurrency;
+            row["Pay Frequency"] = emp.payFrequency || "Monthly";
+        }
+
+        row["National ID"] = isManagerUser ? "HIDDEN" : (emp.nationalId || "");
+        return row;
     });
 
+    const slugParts = [
+        branch && branch !== "all" ? sanitizeFilenameSlug(branch) : "",
+        department && department !== "all" ? sanitizeFilenameSlug(department) : "",
+    ].filter(Boolean);
+    const nameSuffix = slugParts.length > 0 ? slugParts.join("-") : "all";
+    const dateTag = new Date().toISOString().slice(0, 10);
     const fmt = String(format).toLowerCase();
 
     if (fmt === "json") {
         return {
             buffer: Buffer.from(JSON.stringify(data, null, 2), "utf8"),
             contentType: "application/json; charset=utf-8",
-            filename: `employees-export-${new Date().toISOString().slice(0, 10)}.json`,
+            filename: `employees-${nameSuffix}-${dateTag}.json`,
         };
     }
 
-    const XLSX = (await import("xlsx")).default || (await import("xlsx"));
-    const ws = XLSX.utils.json_to_sheet(data);
-    const wb = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(wb, ws, "Employees");
+    const fallbackHeaders = [
+        "Employee ID", "First Name", "Last Name", "Work Email", "Personal Email", "Phone Number",
+        "Branch", "Department", "Designation", "Employment Status", "Employment Type",
+        "Work Arrangement", "Work Schedule", "Reporting Manager", "System Role", "Joining Date",
+        ...(shouldIncludeSalary ? ["Basic Salary", "Gross Salary", "Net Salary", "Currency", "Pay Frequency"] : []),
+        "National ID",
+    ];
 
     if (fmt === "xlsx") {
-        const buffer = XLSX.write(wb, { type: "buffer", bookType: "xlsx" });
         return {
-            buffer,
+            buffer: buildXlsxBuffer(data, "Employees", fallbackHeaders),
             contentType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            filename: `employees-export-${new Date().toISOString().slice(0, 10)}.xlsx`,
+            filename: `employees-${nameSuffix}-${dateTag}.xlsx`,
         };
     }
 
-    // Default to CSV
-    const rawCsv = XLSX.utils.sheet_to_csv(ws);
-    // Neutralize formula injection triggers on exported cells when opened in Excel/Sheets
-    const csvString = rawCsv
-        .split(/\r?\n/)
-        .map((line) =>
-            line
-                .split(/,(?=(?:(?:[^"]*"){2})*[^"]*$)/)
-                .map((cell) => {
-                    const stripped = cell.startsWith('"') && cell.endsWith('"') ? cell.slice(1, -1).replace(/""/g, '"') : cell;
-                    const safe = String(sanitizeCsvCell(stripped));
-                    return safe.includes(",") || safe.includes('"') || safe.includes("\n")
-                        ? `"${safe.replace(/"/g, '""')}"`
-                        : safe;
-                })
-                .join(",")
-        )
-        .join("\n");
     return {
-        buffer: Buffer.from(csvString, "utf8"),
+        buffer: buildCsvBuffer(data, fallbackHeaders),
         contentType: "text/csv; charset=utf-8",
-        filename: `employees-export-${new Date().toISOString().slice(0, 10)}.csv`,
+        filename: `employees-${nameSuffix}-${dateTag}.csv`,
     };
 }
 

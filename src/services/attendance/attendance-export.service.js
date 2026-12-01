@@ -1,10 +1,15 @@
 // src/services/attendance/attendance-export.service.js
-import XLSX from "xlsx";
 import { AttendanceRecord } from "../../model/attendance/attendance.model.js";
 import { Employee } from "../../model/employee/employee.model.js";
 import { getWorkspaceOrThrow } from "../workspace/workspace.service.js";
-import { getCallerRoleContext, buildManagerDirectReportsMongoFilter } from "../employee/employee.service.js";
-import { sanitizeCsvCell } from "../../utils/security.js";
+import { getCallerRoleContext, buildManagerDirectReportsMongoFilter, calculateRecordHours } from "../employee/employee.service.js";
+import { buildCsvBuffer, buildXlsxBuffer, matchesEmployeeBranch } from "../../utils/export.js";
+
+const ATTENDANCE_FALLBACK_HEADERS = [
+    "Date", "EmployeeID", "Name", "Branch", "Department", "Designation",
+    "WorkArrangement", "EmploymentType", "Status", "Source", "CheckIn", "CheckOut",
+    "HoursWorked", "RequiredHours", "ShortHours", "DeviceMarkedPresent", "MarkedBy", "Note",
+];
 
 /**
  * Build the list of rows for export. Does not paginate.
@@ -14,7 +19,7 @@ async function buildRows(workspace, query, userId = null) {
     if (query.from && query.to) {
         filter.date = { $gte: query.from, $lte: query.to };
     }
-    if (query.status) filter.status = query.status;
+    if (query.status && query.status !== "all") filter.status = query.status;
 
     if (userId) {
         const { caller, callerEmployee, isManager } = await getCallerRoleContext(userId, workspace);
@@ -26,7 +31,7 @@ async function buildRows(workspace, query, userId = null) {
     }
 
     let records = await AttendanceRecord.find(filter)
-        .populate("employee", "firstName lastName employeeId department designation joiningDate createdAt")
+        .populate("employee", "firstName lastName employeeId department designation branch workLocation workArrangement employmentType workingHours joiningDate createdAt")
         .populate("markedBy", "fullName")
         .sort({ date: -1, createdAt: -1 })
         .lean();
@@ -44,9 +49,25 @@ async function buildRows(workspace, query, userId = null) {
         return true;
     });
 
-    if (query.department) {
+    if (query.branch && query.branch !== "all") {
+        records = records.filter((r) => matchesEmployeeBranch(r.employee, query.branch));
+    }
+    if (query.department && query.department !== "all") {
+        const targetDept = String(query.department).trim().toLowerCase();
         records = records.filter(
-            (r) => r.employee && r.employee.department === query.department
+            (r) => r.employee && String(r.employee.department || "").trim().toLowerCase() === targetDept
+        );
+    }
+    if (query.employmentType && query.employmentType !== "all") {
+        const targetType = String(query.employmentType).trim().toLowerCase();
+        records = records.filter(
+            (r) => r.employee && String(r.employee.employmentType || "").trim().toLowerCase() === targetType
+        );
+    }
+    if (query.workArrangement && query.workArrangement !== "all") {
+        const targetArr = String(query.workArrangement).trim().toLowerCase();
+        records = records.filter(
+            (r) => r.employee && String(r.employee.workArrangement || "").trim().toLowerCase() === targetArr
         );
     }
     if (query.q) {
@@ -61,16 +82,24 @@ async function buildRows(workspace, query, userId = null) {
     return records.map((r) => {
         const emp = r.employee || {};
         const markedBy = r.markedBy ? r.markedBy.fullName : "";
+        const reqHours = Number(r.requiredHours) || Number(emp.workingHours) || 8;
+        const hrs = calculateRecordHours(r, reqHours);
         return {
             Date: r.date,
             EmployeeID: emp.employeeId ?? "",
             Name: `${emp.firstName ?? ""} ${emp.lastName ?? ""}`.trim(),
+            Branch: emp.branch || emp.workLocation || "",
             Department: emp.department ?? "",
             Designation: emp.designation ?? "",
+            WorkArrangement: emp.workArrangement ?? "",
+            EmploymentType: emp.employmentType ?? "",
             Status: r.status,
             Source: r.source,
             CheckIn: r.checkIn ? new Date(r.checkIn).toISOString() : "",
             CheckOut: r.checkOut ? new Date(r.checkOut).toISOString() : "",
+            HoursWorked: hrs,
+            RequiredHours: reqHours,
+            ShortHours: r.shortHours ?? 0,
             DeviceMarkedPresent: r.deviceMarkedPresent ? "yes" : "",
             MarkedBy: markedBy,
             Note: r.note ?? "",
@@ -84,30 +113,7 @@ async function buildRows(workspace, query, userId = null) {
 export async function exportAttendanceCsv(userId, query) {
     const workspace = await getWorkspaceOrThrow(userId);
     const rows = await buildRows(workspace, query, userId);
-
-    const headers = Object.keys(
-        rows[0] ?? {
-            Date: "", EmployeeID: "", Name: "", Department: "", Designation: "",
-            Status: "", Source: "", CheckIn: "", CheckOut: "",
-            DeviceMarkedPresent: "", MarkedBy: "", Note: "",
-        }
-    );
-
-    const escape = (v) => {
-        const s = String(sanitizeCsvCell(v ?? ""));
-        if (s.includes(",") || s.includes('"') || s.includes("\n")) {
-            return `"${s.replace(/"/g, '""')}"`;
-        }
-        return s;
-    };
-
-    const lines = [headers.join(",")];
-    for (const row of rows) {
-        lines.push(headers.map((h) => escape(row[h])).join(","));
-    }
-
-    // UTF-8 BOM so Excel opens it correctly.
-    return Buffer.from("\uFEFF" + lines.join("\n"), "utf8");
+    return buildCsvBuffer(rows, ATTENDANCE_FALLBACK_HEADERS);
 }
 
 /**
@@ -116,10 +122,5 @@ export async function exportAttendanceCsv(userId, query) {
 export async function exportAttendanceXlsx(userId, query) {
     const workspace = await getWorkspaceOrThrow(userId);
     const rows = await buildRows(workspace, query, userId);
-
-    const ws = XLSX.utils.json_to_sheet(rows);
-    const wb = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(wb, ws, "Attendance");
-
-    return XLSX.write(wb, { type: "buffer", bookType: "xlsx" });
+    return buildXlsxBuffer(rows, "Attendance", ATTENDANCE_FALLBACK_HEADERS);
 }

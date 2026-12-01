@@ -108,7 +108,7 @@ attendanceRecordSchema.methods.toSafeJSON = function (populatedEmployee = null) 
         designation:
             emp && typeof emp === "object" ? emp.designation ?? "" : undefined,
         branch:
-            emp && typeof emp === "object" ? emp.workLocation ?? "" : undefined,
+            emp && typeof emp === "object" ? (emp.branch || emp.workLocation || "") : undefined,
         joiningDate:
             emp && typeof emp === "object"
                 ? (emp.joiningDate instanceof Date
