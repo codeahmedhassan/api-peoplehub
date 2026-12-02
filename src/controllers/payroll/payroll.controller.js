@@ -142,7 +142,12 @@ export const saveAdjustmentsController = asyncHandler(async (req, res) => {
     }
     const markedAdjustments = adjustments.map((a) => ({
         ...a,
-        isManualAdjustment: true,
+        isManualAdjustment:
+            a.isManualAdjustment !== undefined
+                ? Boolean(a.isManualAdjustment)
+                : a.isManualOverride !== undefined
+                ? Boolean(a.isManualOverride)
+                : true,
     }));
     const batch = await generatePayrollBatch(workspace._id, month, req.userId, markedAdjustments);
     return res.status(200).json(new ApiResponse(200, { batch }, "Attendance adjustments saved and payroll recalculated"));

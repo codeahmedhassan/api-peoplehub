@@ -10,6 +10,9 @@ import { getWorkspaceOrThrow, checkWorkspaceHasHR } from "../workspace/workspace
 import { getCallerRoleContext, buildManagerDirectReportsMongoFilter, calculateRecordHours } from "../employee/employee.service.js";
 import {
     getDateInTimezone,
+    getTimeHHMMInTimezone,
+    normalizeCutoffTime,
+    hasCutoffTimePassed,
     getRollupDates,
     isWeekend,
 } from "../../utils/timezone.js";
@@ -21,11 +24,13 @@ import {
 // Helpers
 // -------------------------------------------------------------------
 
-function getEmployeeHireDateStr(emp) {
+function getEmployeeHireDateStr(emp, timezone = null) {
     if (!emp) return null;
     const jd = emp.joiningDate || emp.createdAt;
     if (!jd) return null;
-    if (jd instanceof Date) return jd.toISOString().slice(0, 10);
+    if (jd instanceof Date) {
+        return timezone ? getDateInTimezone(jd, timezone) : jd.toISOString().slice(0, 10);
+    }
     if (typeof jd === "string") return jd.slice(0, 10);
     return null;
 }
@@ -187,6 +192,11 @@ export async function listAttendance(userId, query) {
     const workspace = await getWorkspaceOrThrow(userId);
     const { caller, callerEmployee, isManager } = await getCallerRoleContext(userId, workspace);
 
+    const todayInWs = getDateInTimezone(new Date(), workspace.timezone);
+    if (!query.to || query.to >= todayInWs) {
+        await autoMarkAbsentAfterCutoffForWorkspace(workspace, todayInWs).catch(() => {});
+    }
+
     const filter = buildRangeFilter(workspace._id, query);
     let employeeIds = await resolveEmployeeFilter(workspace._id, query);
 
@@ -269,6 +279,11 @@ export async function getAttendanceSummary(userId, query) {
     const workspace = await getWorkspaceOrThrow(userId);
     const { caller, callerEmployee, isManager } = await getCallerRoleContext(userId, workspace);
     const { from, to } = query;
+
+    const todayInWs = getDateInTimezone(new Date(), workspace.timezone);
+    if (!to || to >= todayInWs) {
+        await autoMarkAbsentAfterCutoffForWorkspace(workspace, todayInWs).catch(() => {});
+    }
 
     const filter = { workspace: workspace._id, date: { $gte: from, $lte: to } };
 
@@ -474,12 +489,17 @@ export async function getTodayAttendance(userId, clientDate = null) {
     const hasHR = await checkWorkspaceHasHR(workspace._id, workspace.owner);
     const canMarkAttendance = isHR || isCEO;
 
+    const workspaceToday = getDateInTimezone(new Date(), workspace.timezone);
     const today = (clientDate && /^\d{4}-\d{2}-\d{2}$/.test(String(clientDate).trim()))
         ? String(clientDate).trim()
-        : getDateInTimezone(new Date(), workspace.timezone);
+        : workspaceToday;
 
-    // Ensure remote employees are automatically recorded as "remote" for today
+    // Ensure remote employees are automatically recorded as "remote" for today,
+    // and unattended employees are marked absent once the org cutoff time passes.
     await autoMarkRemoteAttendanceForWorkspace(workspace._id, today).catch(() => {});
+    if (today === workspaceToday) {
+        await autoMarkAbsentAfterCutoffForWorkspace(workspace, today).catch(() => {});
+    }
 
     let empFilter = { workspace: workspace._id };
     if (isManager) {
@@ -728,10 +748,13 @@ export async function markAttendance(userId, body) {
 }
 
 // -------------------------------------------------------------------
-// Rollup — writes absent/weekend/holiday/remote for past days
+// Rollup — writes absent/weekend/holiday/remote for past days or post-cutoff today
 // -------------------------------------------------------------------
-export async function rollupWorkspace(workspace, dates) {
-    const { _id: workspaceId, attendance } = workspace;
+const AUTO_ABSENT_CUTOFF_TTL_MS = 60 * 1000;
+const recentCutoffCache = new Map();
+
+export async function rollupWorkspace(workspace, dates, options = {}) {
+    const { _id: workspaceId, attendance, timezone } = workspace;
     const weekendDays = attendance?.weekendDays ?? [0, 6];
     const holidays = attendance?.holidays ?? [];
 
@@ -741,7 +764,8 @@ export async function rollupWorkspace(workspace, dates) {
     const employees = await Employee.find({
         workspace: workspaceId,
         isDeleted: { $ne: true },
-        employmentStatus: { $nin: ["Terminated", "Resigned", "Inactive"] },
+        isActive: { $ne: false },
+        employmentStatus: { $nin: ["Terminated", "Resigned", "Inactive", "Suspended"] },
         attendanceEligibility: { $ne: "Not Eligible" },
     })
         .select("_id workArrangement workingHours isActive employmentStatus attendanceEligibility joiningDate createdAt")
@@ -766,14 +790,23 @@ export async function rollupWorkspace(workspace, dates) {
     let created = 0;
 
     for (const date of dates) {
-        // Which employees already have a record on this date?
+        // Which employees already have a non-unmarked record on this date?
         const existing = await AttendanceRecord.find({
             workspace: workspaceId,
             date,
         })
-            .select("employee")
+            .select("_id employee status")
             .lean();
-        const have = new Set(existing.map((r) => r.employee.toString()));
+        const have = new Set(
+            existing
+                .filter((r) => r.status && r.status !== "unmarked")
+                .map((r) => r.employee.toString())
+        );
+        const unmarkedByEmp = new Map(
+            existing
+                .filter((r) => !r.status || r.status === "unmarked")
+                .map((r) => [r.employee.toString(), r._id])
+        );
         const onApprovedLeave = new Set(
             approvedLeaves
                 .filter((lv) => lv.startDate <= date && lv.endDate >= date)
@@ -783,13 +816,13 @@ export async function rollupWorkspace(workspace, dates) {
         const isHoliday = holidayDates.has(date);
         const weekend = isWeekend(date, weekendDays);
 
-        // Bulk write for everyone who doesn't have a record
+        // Bulk write for everyone who doesn't have a marked record
         const ops = [];
         for (const emp of employees) {
             const empKey = emp._id.toString();
             if (have.has(empKey)) continue;
 
-            const hireDateStr = getEmployeeHireDateStr(emp);
+            const hireDateStr = getEmployeeHireDateStr(emp, timezone);
             if (hireDateStr && date < hireDateStr) {
                 // Do not generate auto-records for dates before employee was hired
                 continue;
@@ -812,37 +845,66 @@ export async function rollupWorkspace(workspace, dates) {
                 ? "Auto-marked: Approved leave"
                 : isRemote && !isHoliday && !weekend
                 ? "Auto-marked: Remote work arrangement"
+                : status === "absent"
+                ? (options.isCutoffSweep && options.cutoffTime
+                    ? `Auto-marked absent after workday cut-off (${options.cutoffTime})`
+                    : "Auto-marked absent")
                 : "";
 
-            ops.push({
-                updateOne: {
-                    filter: { workspace: workspaceId, employee: emp._id, date },
-                    update: {
-                        $setOnInsert: {
-                            workspace: workspaceId,
-                            employee: emp._id,
-                            date,
-                            status,
-                            source: "auto",
-                            hoursWorked,
-                            requiredHours: reqHours,
-                            shortHours: 0,
-                            hourlyRate: 0,
-                            dailySalary: 0,
-                            deductionAmount: 0,
-                            earnedSalary: 0,
-                            salaryDeductionApplied: false,
-                            deviceMarkedPresent: false,
-                            note,
+            const unmarkedId = unmarkedByEmp.get(empKey);
+            if (unmarkedId) {
+                ops.push({
+                    updateOne: {
+                        filter: { _id: unmarkedId, status: { $in: ["unmarked", null] } },
+                        update: {
+                            $set: {
+                                status,
+                                source: "auto",
+                                hoursWorked,
+                                requiredHours: reqHours,
+                                shortHours: 0,
+                                hourlyRate: 0,
+                                dailySalary: 0,
+                                deductionAmount: 0,
+                                earnedSalary: 0,
+                                salaryDeductionApplied: false,
+                                deviceMarkedPresent: false,
+                                note,
+                            },
                         },
                     },
-                    upsert: true,
-                },
-            });
+                });
+            } else {
+                ops.push({
+                    updateOne: {
+                        filter: { workspace: workspaceId, employee: emp._id, date },
+                        update: {
+                            $setOnInsert: {
+                                workspace: workspaceId,
+                                employee: emp._id,
+                                date,
+                                status,
+                                source: "auto",
+                                hoursWorked,
+                                requiredHours: reqHours,
+                                shortHours: 0,
+                                hourlyRate: 0,
+                                dailySalary: 0,
+                                deductionAmount: 0,
+                                earnedSalary: 0,
+                                salaryDeductionApplied: false,
+                                deviceMarkedPresent: false,
+                                note,
+                            },
+                        },
+                        upsert: true,
+                    },
+                });
+            }
         }
         if (ops.length > 0) {
             const res = await AttendanceRecord.bulkWrite(ops, { ordered: false });
-            created += res.upsertedCount || 0;
+            created += (res.upsertedCount || 0) + (res.modifiedCount || 0);
         }
     }
 
@@ -850,8 +912,51 @@ export async function rollupWorkspace(workspace, dates) {
 }
 
 /**
+ * Check if workspace autoMarkAbsent is enabled and current local time in workspace.timezone
+ * has reached/passed endOfDayTime (or autoAbsentTime). If so, mark today's unattended
+ * eligible employees as absent (skipping anyone already marked / clocked in / on leave / remote / weekend / holiday).
+ */
+export async function autoMarkAbsentAfterCutoffForWorkspace(
+    workspace,
+    targetDate = null,
+    { force = false, now = new Date() } = {}
+) {
+    if (!workspace?._id) return { created: 0, skipped: true, reason: "missing_workspace" };
+    if (!workspace.attendance?.autoMarkAbsent) {
+        return { created: 0, skipped: true, reason: "autoMarkAbsent disabled" };
+    }
+
+    const today = targetDate || getDateInTimezone(now, workspace.timezone);
+    const cutoffTime = normalizeCutoffTime(
+        workspace.attendance?.endOfDayTime || workspace.attendance?.autoAbsentTime || "19:00"
+    );
+    const nowHHMM = getTimeHHMMInTimezone(now, workspace.timezone);
+
+    if (!hasCutoffTimePassed(nowHHMM, cutoffTime)) {
+        return { created: 0, skipped: true, reason: "before_cutoff", nowHHMM, cutoffTime };
+    }
+
+    const cacheKey = `${workspace._id.toString()}:${today}:${cutoffTime}`;
+    if (!force) {
+        const lastRun = recentCutoffCache.get(cacheKey);
+        if (lastRun && Date.now() - lastRun < AUTO_ABSENT_CUTOFF_TTL_MS) {
+            return { created: 0, cached: true };
+        }
+    }
+
+    recentCutoffCache.set(cacheKey, Date.now());
+    const result = await rollupWorkspace(workspace, [today], {
+        isCutoffSweep: true,
+        cutoffTime,
+    });
+
+    return { skipped: false, date: today, cutoffTime, nowHHMM, ...result };
+}
+
+/**
  * Manual trigger — runs rollup for a single workspace, ignoring the lastRollupDate.
- * If `days` isn't passed, uses the last 7 completed days in workspace TZ.
+ * If `days` isn't passed, uses the last 7 completed days in workspace TZ and also runs
+ * today's cutoff check if the configured endOfDayTime has already passed.
  */
 export async function triggerRollupForWorkspace(workspace, days = null) {
     const today = getDateInTimezone(new Date(), workspace.timezone);
@@ -869,17 +974,27 @@ export async function triggerRollupForWorkspace(workspace, days = null) {
     const dates = days ?? getRollupDates(today, ROLLUP_LOOKBACK_DAYS);
 
     const result = await rollupWorkspace(workspace, dates);
+    const sameDayResult = days
+        ? { created: 0, skipped: true }
+        : await autoMarkAbsentAfterCutoffForWorkspace(workspace, today, { force: true });
 
     workspace.attendance.lastRollupDate = today;
     await workspace.save();
 
-    return { skipped: false, ...result, dates };
+    return {
+        skipped: false,
+        created: (result.created || 0) + (sameDayResult.created || 0),
+        dates,
+        sameDayMarked: sameDayResult.created || 0,
+    };
 }
 
 /**
- * Walk all workspaces, run rollup for any whose local midnight just passed.
- * Also automatically records remote attendance and sweeps expiring probations.
- * Called by the hourly cron.
+ * Walk all workspaces:
+ *  - Auto-mark remote attendance
+ *  - Run daily lookback rollup & expiring probations check when local midnight passes
+ *  - Run same-day auto-absent sweep when local time >= endOfDayTime / autoAbsentTime
+ * Called by the scheduled attendance job.
  */
 export async function runHourlyRollupSweep() {
     let checkExpiringProbations;
@@ -893,29 +1008,46 @@ export async function runHourlyRollupSweep() {
 
     for (const ws of allWorkspaces) {
         const today = getDateInTimezone(new Date(), ws.timezone);
+        const last = ws.attendance?.lastRollupDate;
 
-        // Always auto-mark remote employees and check expiring probations
+        // Always auto-mark remote employees for today (uses 5-min TTL cache)
         try {
             await autoMarkRemoteAttendanceForWorkspace(ws._id, today);
-            if (checkExpiringProbations) {
-                await checkExpiringProbations(ws._id);
-            }
         } catch (err) {
-            console.error(`[sweep] helpers failed for workspace ${ws._id}:`, err.message);
+            console.error(`[sweep] remote auto-mark failed for workspace ${ws._id}:`, err.message);
         }
 
-        if (!ws.attendance?.autoMarkAbsent) continue;
-
-        const last = ws.attendance?.lastRollupDate;
-        if (last === today) continue; // already processed today
+        if (!ws.attendance?.autoMarkAbsent) {
+            if (last !== today) {
+                try {
+                    if (checkExpiringProbations) await checkExpiringProbations(ws._id);
+                    await Workspace.updateOne(
+                        { _id: ws._id },
+                        { $set: { "attendance.lastRollupDate": today } }
+                    );
+                } catch {}
+            }
+            continue;
+        }
 
         try {
-            await rollupWorkspace(ws, getRollupDates(today, ROLLUP_LOOKBACK_DAYS));
-            await Workspace.updateOne(
-                { _id: ws._id },
-                { $set: { "attendance.lastRollupDate": today } }
-            );
-            workspacesProcessed += 1;
+            let processed = false;
+            if (last !== today) {
+                if (checkExpiringProbations) {
+                    await checkExpiringProbations(ws._id).catch(() => {});
+                }
+                await rollupWorkspace(ws, getRollupDates(today, ROLLUP_LOOKBACK_DAYS));
+                await Workspace.updateOne(
+                    { _id: ws._id },
+                    { $set: { "attendance.lastRollupDate": today } }
+                );
+                processed = true;
+            }
+
+            const cutoffRes = await autoMarkAbsentAfterCutoffForWorkspace(ws, today, { force: true });
+            if (processed || (cutoffRes.created && cutoffRes.created > 0)) {
+                workspacesProcessed += 1;
+            }
         } catch (err) {
             console.error(`[rollup] failed for workspace ${ws._id}:`, err.message);
         }

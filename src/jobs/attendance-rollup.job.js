@@ -4,12 +4,12 @@ import { runHourlyRollupSweep } from "../services/attendance/attendance.service.
 import { ROLLUP_INTERVAL_CRON } from "../constants/attendance.js";
 
 /**
- * Starts the hourly attendance rollup cron.
+ * Starts the scheduled attendance rollup cron.
  * Called once at server boot from src/index.js.
  *
- * Runs at :15 past every hour. For each workspace, checks if its local
- * midnight has passed since last processed. If so, marks absent/weekend/holiday
- * for the last N completed days.
+ * Runs every 5 minutes. For each workspace:
+ *  - Checks if its local midnight has passed since last processed (past days rollup).
+ *  - Checks if its configured endOfDayTime / autoAbsentTime has passed today (same-day auto-absent).
  */
 export function startAttendanceRollupJob() {
     const task = cron.schedule(ROLLUP_INTERVAL_CRON, async () => {

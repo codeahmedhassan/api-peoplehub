@@ -57,6 +57,58 @@ export function getDateInTimezone(date, timezoneString) {
 }
 
 /**
+ * Return "HH:MM" (24-hour) for the given Date in the given timezone.
+ * Falls back to UTC if the timezone string can't be parsed.
+ */
+export function getTimeHHMMInTimezone(date, timezoneString) {
+    const parsedDate = date instanceof Date ? date : new Date(date ?? Date.now());
+    const safeDate = Number.isNaN(parsedDate.getTime()) ? new Date() : parsedDate;
+
+    const offsetMin = parseTimezoneOffsetMinutes(timezoneString);
+    if (offsetMin !== null) {
+        const shiftMs = offsetMin * 60 * 1000;
+        const shifted = new Date(safeDate.getTime() + shiftMs);
+        return shifted.toISOString().slice(11, 16);
+    }
+
+    if (timezoneString && typeof timezoneString === "string") {
+        try {
+            const parts = new Intl.DateTimeFormat("en-GB", {
+                timeZone: timezoneString.trim(),
+                hour: "2-digit",
+                minute: "2-digit",
+                hour12: false,
+            }).formatToParts(safeDate);
+            let h = parts.find((p) => p.type === "hour")?.value || "00";
+            const m = parts.find((p) => p.type === "minute")?.value || "00";
+            if (h === "24") h = "00";
+            return `${h.padStart(2, "0")}:${m.padStart(2, "0")}`;
+        } catch {
+            // Invalid IANA timezone string — fall back to UTC below
+        }
+    }
+
+    return safeDate.toISOString().slice(11, 16);
+}
+
+/**
+ * Validate/normalize an "HH:MM" cut-off string, defaulting to "19:00".
+ */
+export function normalizeCutoffTime(cutoffTime) {
+    const raw = typeof cutoffTime === "string" ? cutoffTime.trim() : "";
+    return /^([01]\d|2[0-3]):([0-5]\d)$/.test(raw) ? raw : "19:00";
+}
+
+/**
+ * Return true if the current local HH:MM is at or past the workspace cutoff HH:MM.
+ */
+export function hasCutoffTimePassed(nowHHMM, cutoffTime) {
+    const normalized = normalizeCutoffTime(cutoffTime);
+    if (!nowHHMM || typeof nowHHMM !== "string") return false;
+    return nowHHMM >= normalized;
+}
+
+/**
  * Return the Date at 00:00:00 in the given timezone, expressed as UTC.
  * Used to compute "the moment a day started" for rollup boundaries.
  */

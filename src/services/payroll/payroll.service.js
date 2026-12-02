@@ -795,7 +795,14 @@ export async function calculateEmployeeLeaveAndAbsenceBreakdown(
 // Payroll Batch Execution Service
 // -------------------------------------------------------------------
 
-export async function generatePayrollBatch(workspaceId, month, userId, adjustments = [], payFrequency = "All") {
+export async function generatePayrollBatch(
+    workspaceId,
+    month,
+    userId,
+    adjustments = [],
+    payFrequency = "All",
+    { syncSiblingBatches = true } = {}
+) {
     const [settings, components, workspace] = await Promise.all([
         getPayrollSettings(workspaceId),
         getComponents(workspaceId),
@@ -867,8 +874,42 @@ export async function generatePayrollBatch(workspaceId, month, userId, adjustmen
 
     const monthBaseDays = settings.workingDaysBasis === "fixed_30" ? 30 : daysInMonth;
 
-    // Use provided adjustments if explicitly passed (e.g. from Attendance & Adjustments page)
-    const effectiveAdjustments = Array.isArray(adjustments) && adjustments.length > 0 ? adjustments : [];
+    // Use provided adjustments if explicitly passed; otherwise preserve saved manual adjustments
+    // from existing batches for this month so Regenerate Batch never erases HR's overrides.
+    let effectiveAdjustments = Array.isArray(adjustments) && adjustments.length > 0 ? adjustments : [];
+    if (effectiveAdjustments.length === 0) {
+        const candidateBatches = existingBatch
+            ? [existingBatch]
+            : await PayrollBatch.find({
+                  workspace: workspaceId,
+                  month,
+                  status: { $ne: "cancelled" },
+              })
+                  .sort({ updatedAt: -1 })
+                  .lean();
+
+        const manualEntries = [];
+        const seenEmp = new Set();
+        for (const b of candidateBatches) {
+            for (const entry of b.entries || []) {
+                const empKey = String(entry.employee || entry.employeeId || "");
+                if (!entry.isManualAdjustment || !empKey || seenEmp.has(empKey)) continue;
+                seenEmp.add(empKey);
+                manualEntries.push({
+                    employee: entry.employee,
+                    employeeId: entry.employeeId,
+                    workingDays: entry.workingDays,
+                    unpaidDays: entry.unpaidDays,
+                    presentDays: entry.presentDays,
+                    paidLeaveDays: entry.paidLeaveDays,
+                    unpaidLeaveDays: entry.unpaidLeaveDays,
+                    overtimeHours: entry.overtimeHours,
+                    isManualAdjustment: true,
+                });
+            }
+        }
+        effectiveAdjustments = manualEntries;
+    }
 
     // 4. Load attendance summaries & loans for this month
     const entries = [];
@@ -909,12 +950,13 @@ export async function generatePayrollBatch(workspaceId, month, userId, adjustmen
         }
 
         // Check if HR provided manual adjustments for this employee
-        const manualAdj = effectiveAdjustments.find(
+        const rawAdj = effectiveAdjustments.find(
             (a) =>
                 (a.employeeId && String(a.employeeId) === String(emp.employeeId)) ||
                 (a.id && String(a.id) === String(emp._id)) ||
                 (a.employee && String(a.employee) === String(emp._id))
         );
+        const manualAdj = rawAdj && rawAdj.isManualAdjustment !== false ? rawAdj : null;
 
         if (manualAdj && manualAdj.workingDays !== undefined && manualAdj.workingDays !== null) {
             empWorkingDays = Number(manualAdj.workingDays);
@@ -1248,14 +1290,38 @@ export async function generatePayrollBatch(workspaceId, month, userId, adjustmen
         entries,
     };
 
+    let savedBatch;
     if (existingBatch) {
         Object.assign(existingBatch, batchData);
         await existingBatch.save();
-        return existingBatch;
+        savedBatch = existingBatch;
     } else {
-        const newBatch = await PayrollBatch.create(batchData);
-        return newBatch;
+        savedBatch = await PayrollBatch.create(batchData);
     }
+
+    // When explicit attendance adjustments are saved, keep any frequency-specific non-disbursed batches
+    // for the same month synchronized so switching payFrequency or clicking Regenerate never reverts overrides.
+    if (syncSiblingBatches && Array.isArray(adjustments) && adjustments.length > 0) {
+        const siblingBatches = await PayrollBatch.find({
+            workspace: workspaceId,
+            month,
+            _id: { $ne: savedBatch._id },
+            status: { $nin: ["disbursed", "cancelled"] },
+        }).select("payFrequency").lean();
+
+        for (const sb of siblingBatches) {
+            await generatePayrollBatch(
+                workspaceId,
+                month,
+                userId,
+                adjustments,
+                sb.payFrequency || "All",
+                { syncSiblingBatches: false }
+            );
+        }
+    }
+
+    return savedBatch;
 }
 
 /**
@@ -1982,8 +2048,19 @@ export async function getAttendanceAdjustments(workspaceId, month) {
         employmentStatus: { $in: ["Active", "Probation", "On Leave"] },
     }).sort({ firstName: 1, lastName: 1 }).lean();
 
-    // Load any existing batch for this month
-    const existingBatch = await PayrollBatch.findOne({ workspace: workspaceId, month }).lean();
+    // Load latest active batch for this month (prioritizing disbursed > approved > draft & most recently updated)
+    const monthBatches = await PayrollBatch.find({
+        workspace: workspaceId,
+        month,
+        status: { $ne: "cancelled" },
+    }).lean();
+    const statusRank = { disbursed: 4, approved: 3, review: 2, draft: 1, cancelled: 0 };
+    monthBatches.sort((a, b) => {
+        const rankDiff = (statusRank[b.status] || 0) - (statusRank[a.status] || 0);
+        if (rankDiff !== 0) return rankDiff;
+        return new Date(b.updatedAt || b.createdAt).getTime() - new Date(a.updatedAt || a.createdAt).getTime();
+    });
+    const existingBatch = monthBatches[0] || null;
 
     const adjustments = [];
 
@@ -2058,6 +2135,7 @@ export async function getAttendanceAdjustments(workspaceId, month) {
                 finalOt += Math.round((att.hoursWorked - reqH) * 10) / 10;
             }
         }
+        const realTimeOvertimeHours = finalOt;
 
         if (isManualOverride && batchEntry) {
             const parsedUnpaid = Number(batchEntry.unpaidDays);
@@ -2092,6 +2170,7 @@ export async function getAttendanceAdjustments(workspaceId, month) {
             isManualOverride,
             realTimeUnpaidDays: breakdown.unpaidDays,
             realTimePresentDays: breakdown.presentDays,
+            realTimeOvertimeHours,
             isNewHireThisMonth,
             joiningDate: empJoiningIso,
             unexcusedAbsenceDays: breakdown.unexcusedAbsenceDays,

@@ -17,6 +17,9 @@ import {
 const optionalString = (max = 200) =>
     Joi.string().trim().max(max).allow("").default("");
 
+const optionalPatchString = (max = 200) =>
+    Joi.string().trim().max(max).allow("", null);
+
 export const createEmployeeSchema = Joi.object({
     // --- Basic ---
     employeeId: optionalString(60),
@@ -133,19 +136,19 @@ export const updateEmployeeSchema = Joi.object({
     manuallyPickedAvatar: Joi.boolean(),
 
     // Employment
-    employmentStatus: Joi.string().valid(...EMPLOYMENT_STATUSES),
-    employmentType: Joi.string().valid(...EMPLOYMENT_TYPES),
+    employmentStatus: Joi.string().trim().min(1).max(80),
+    employmentType: Joi.string().trim().min(1).max(80),
     designation: Joi.string().trim().max(120).allow(""),
-    branch: optionalString(120),
+    branch: optionalPatchString(120),
     department: Joi.string().trim().min(1).max(120).allow(""),
     reportingManager: Joi.string().trim().max(120).allow(""),
     joiningDate: Joi.string().isoDate(),
-    workLocation: optionalString(120),
-    workArrangement: Joi.string().valid(...WORK_ARRANGEMENTS, ""),
+    workLocation: optionalPatchString(120),
+    workArrangement: Joi.string().valid(...WORK_ARRANGEMENTS, "").allow("", null),
     probationStatus: Joi.string().valid("In Probation", "Passed", "Extended", "Not Applicable", "").allow(""),
     probationEndDate: Joi.string().isoDate().allow("", null),
     contractEndDate: Joi.string().isoDate().allow("", null),
-    employeeCategory: Joi.string().valid(...EMPLOYEE_CATEGORIES, ""),
+    employeeCategory: Joi.string().trim().max(80).allow(""),
 
     // Contact
     personalEmail: Joi.string().email().max(254).allow("", null),
@@ -176,7 +179,7 @@ export const updateEmployeeSchema = Joi.object({
     // Compensation
     salaryAmount: Joi.number().min(0),
     salaryCurrency: Joi.string().trim().max(10).allow(""),
-    salaryChangeReason: optionalString(200),
+    salaryChangeReason: optionalPatchString(200),
     payFrequency: Joi.string().valid(...PAY_FREQUENCIES),
     bankAccountName: Joi.string().trim().max(150).allow(""),
     bankAccountNumber: Joi.string().trim().max(60).allow(""),
@@ -185,7 +188,7 @@ export const updateEmployeeSchema = Joi.object({
     payrollGroup: Joi.string().trim().max(120).allow(""),
 
     // Confidential
-    confidentialNotes: optionalString(2000),
+    confidentialNotes: optionalPatchString(2000),
     backgroundCheckStatus: Joi.string().valid("Verified", "Pending", "Failed", "In Progress", "").allow(""),
 
     // Qualifications & Background

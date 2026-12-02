@@ -55,6 +55,6 @@ export const DEFAULT_WEEKEND_DAYS = [0, 6];
 // Rollup looks back this many days in case the server was down.
 export const ROLLUP_LOOKBACK_DAYS = 7;
 
-// Rollup runs at :15 past each hour. If a workspace's local time
-// crossed midnight during the previous hour, it gets processed.
-export const ROLLUP_INTERVAL_CRON = "15 * * * *";
+// Rollup runs every 5 minutes so workspaces past local midnight roll up past days
+// and workspaces past their configured endOfDayTime / autoAbsentTime mark today absent promptly.
+export const ROLLUP_INTERVAL_CRON = "*/5 * * * *";

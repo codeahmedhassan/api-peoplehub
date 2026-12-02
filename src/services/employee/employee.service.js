@@ -1430,7 +1430,7 @@ export async function createEmployee(userId, body, files = []) {
         await recordAuditLog({
             workspaceId: workspace._id,
             actorId: userId,
-            actorName: callerUser?.fullName || "HR",
+            actorName: caller?.fullName || "HR",
             actorRole: isCEO ? "CEO" : isHR ? "HR" : "Administrator",
             action: "employee.create",
             module: "Employees",
@@ -2139,7 +2139,13 @@ export async function updateEmployee(userId, idOrEmployeeId, patch) {
     setField("department");
     setField("reportingManager");
     setField("joiningDate", parseDate);
+    setField("branch");
     setField("workLocation");
+    if (patch.branch !== undefined && patch.workLocation === undefined) {
+        employee.workLocation = patch.branch;
+    } else if (patch.workLocation !== undefined && patch.branch === undefined) {
+        employee.branch = patch.workLocation;
+    }
     setField("workArrangement");
     setField("probationStatus");
     setField("probationEndDate", parseDate);
@@ -2232,7 +2238,26 @@ export async function updateEmployee(userId, idOrEmployeeId, patch) {
 
     setField("nationalId");
     setField("createLogin");
-    setField("loginEmail");
+    if (patch.loginEmail !== undefined) {
+        const cleanLoginEmail = patch.loginEmail ? patch.loginEmail.trim().toLowerCase() : "";
+        employee.loginEmail = cleanLoginEmail;
+        if (cleanLoginEmail && employee.linkedUser) {
+            try {
+                const { User } = await import("../../model/auth/auth.model.js");
+                const collision = await User.findOne({
+                    email: cleanLoginEmail,
+                    _id: { $ne: employee.linkedUser },
+                }).lean();
+                if (collision) {
+                    throw ApiError.conflict(`A user account with email "${cleanLoginEmail}" already exists.`);
+                }
+                await User.updateOne({ _id: employee.linkedUser }, { $set: { email: cleanLoginEmail } });
+            } catch (err) {
+                if (err instanceof ApiError) throw err;
+                console.error("Non-fatal error updating linked user loginEmail:", err.message);
+            }
+        }
+    }
     setField("systemRole");
     setField("sendInvitation");
 
@@ -2442,7 +2467,7 @@ export async function updateEmployee(userId, idOrEmployeeId, patch) {
         await recordAuditLog({
             workspaceId: workspace._id,
             actorId: userId,
-            actorName: callerUser?.fullName || "HR",
+            actorName: caller?.fullName || "HR",
             actorRole: isCEO ? "CEO" : "HR",
             action: "employee.update",
             module: "Employees",
@@ -3165,7 +3190,13 @@ export async function approveCorrectionRequest(userId, requestId, options = {}) 
     setField("department");
     setField("reportingManager");
     setField("joiningDate", parseDate);
+    setField("branch");
     setField("workLocation");
+    if (patch.branch !== undefined && patch.workLocation === undefined) {
+        employee.workLocation = patch.branch;
+    } else if (patch.workLocation !== undefined && patch.branch === undefined) {
+        employee.branch = patch.workLocation;
+    }
     setField("workArrangement");
     setField("probationStatus");
     setField("probationEndDate", parseDate);
