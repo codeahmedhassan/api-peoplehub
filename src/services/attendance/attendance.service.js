@@ -6,7 +6,8 @@ import { Employee } from "../../model/employee/employee.model.js";
 import { Workspace } from "../../model/workspace/workspace.model.js";
 import { User } from "../../model/auth/auth.model.js";
 import { ApiError } from "../../utils/ApiError.js";
-import { getWorkspaceOrThrow, checkWorkspaceHasHR } from "../workspace/workspace.service.js";
+import { getWorkspaceOrThrow, getWorkspaceOrThrowReadOnly, checkWorkspaceHasHR } from "../workspace/workspace.service.js";
+import { getOrLoadTtl } from "../../utils/ttlCache.js";
 import { getCallerRoleContext, buildManagerDirectReportsMongoFilter, calculateRecordHours } from "../employee/employee.service.js";
 import {
     getDateInTimezone,
@@ -383,7 +384,7 @@ const recentAutoMarkCache = new Map();
  * Automatically mark attendance as "remote" for all active remote employees
  * in the workspace on a given date if they don't already have an attendance record.
  */
-export async function autoMarkRemoteAttendanceForWorkspace(workspaceId, targetDate = null, { force = false } = {}) {
+export async function autoMarkRemoteAttendanceForWorkspace(workspaceId, targetDate = null, { force = false, workspaceObj = null } = {}) {
     if (!workspaceId) return { marked: 0 };
 
     const cacheKey = `${workspaceId}:${targetDate || "today"}`;
@@ -395,7 +396,7 @@ export async function autoMarkRemoteAttendanceForWorkspace(workspaceId, targetDa
     }
 
     try {
-        const workspace = await Workspace.findById(workspaceId).lean();
+        const workspace = workspaceObj || await Workspace.findById(workspaceId).lean();
         if (!workspace) return { marked: 0 };
 
         const date = targetDate || getDateInTimezone(new Date(), workspace.timezone);
@@ -484,9 +485,11 @@ export async function autoMarkRemoteAttendanceForWorkspace(workspaceId, targetDa
 // If caller is Manager: only returns employees assigned under manager.
 // -------------------------------------------------------------------
 export async function getTodayAttendance(userId, clientDate = null) {
-    const workspace = await getWorkspaceOrThrow(userId);
-    const { caller, callerEmployee, isCEO, isHR, isManager } = await getCallerRoleContext(userId, workspace);
-    const hasHR = await checkWorkspaceHasHR(workspace._id, workspace.owner);
+    const workspace = await getWorkspaceOrThrowReadOnly(userId);
+    const [{ caller, callerEmployee, isCEO, isHR, isManager }, hasHR] = await Promise.all([
+        getCallerRoleContext(userId, workspace),
+        getOrLoadTtl(`hasHR:${workspace._id}`, 30000, () => checkWorkspaceHasHR(workspace._id, workspace.owner)),
+    ]);
     const canMarkAttendance = isHR || isCEO;
 
     const workspaceToday = getDateInTimezone(new Date(), workspace.timezone);
@@ -495,11 +498,13 @@ export async function getTodayAttendance(userId, clientDate = null) {
         : workspaceToday;
 
     // Ensure remote employees are automatically recorded as "remote" for today,
-    // and unattended employees are marked absent once the org cutoff time passes.
-    await autoMarkRemoteAttendanceForWorkspace(workspace._id, today).catch(() => {});
-    if (today === workspaceToday) {
-        await autoMarkAbsentAfterCutoffForWorkspace(workspace, today).catch(() => {});
-    }
+    // and unattended employees are marked absent once the org cutoff time passes (in parallel).
+    await Promise.all([
+        autoMarkRemoteAttendanceForWorkspace(workspace._id, today, { workspaceObj: workspace }).catch(() => {}),
+        today === workspaceToday
+            ? autoMarkAbsentAfterCutoffForWorkspace(workspace, today).catch(() => {})
+            : Promise.resolve(),
+    ]);
 
     let empFilter = { workspace: workspace._id };
     if (isManager) {

@@ -152,17 +152,18 @@ export function requireAnyPermission(checks = []) {
                 return next(ApiError.unauthorized("Not authenticated"));
             }
 
-            const user = await getOrSetRequestCache(`auth_user_lean:${req.userId}`, () =>
-                User.findById(req.userId)
-                    .select("-activeSessions -notificationPreferences -legalAcceptance")
-                    .lean()
-            );
+            const { getWorkspaceReadOnly } = await import("../../services/workspace/workspace.service.js");
+            const [user, workspace] = await Promise.all([
+                getOrSetRequestCache(`auth_user_lean:${req.userId}`, () =>
+                    User.findById(req.userId)
+                        .select("-activeSessions -notificationPreferences -legalAcceptance")
+                        .lean()
+                ),
+                getWorkspaceReadOnly(req.userId),
+            ]);
             if (!user) {
                 return next(ApiError.unauthorized("User no longer exists"));
             }
-
-            const { getWorkspaceForUser } = await import("../../services/workspace/workspace.service.js");
-            const workspace = await getWorkspaceForUser(user._id);
 
             const isOwner = Boolean(workspace && workspace.owner && workspace.owner.toString() === user._id.toString());
             const roleStr = String(user.role || "").toLowerCase().trim();

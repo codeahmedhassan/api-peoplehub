@@ -5,7 +5,7 @@ import { ChatMessage } from "../../model/chat/message.model.js";
 import { Conference } from "../../model/conference/conference.model.js";
 import { User } from "../../model/auth/auth.model.js";
 import { Employee } from "../../model/employee/employee.model.js";
-import { getWorkspaceOrThrow } from "../workspace/workspace.service.js";
+import { getWorkspaceOrThrow, getWorkspaceOrThrowReadOnly } from "../workspace/workspace.service.js";
 import { createNotification } from "../notification/notification.service.js";
 import { isEmployeeDirectReport } from "../employee/employee.service.js";
 import { emitToUsers, getActiveRoomCount } from "../realtime/rtcSignaling.service.js";
@@ -1128,7 +1128,7 @@ export async function markConversationAsRead(userId, conversationId) {
  * Total unread messages across all conversations for current user
  */
 export async function getTotalUnreadCount(userId) {
-    const workspace = await getWorkspaceOrThrow(userId);
+    const workspace = await getWorkspaceOrThrowReadOnly(userId);
 
     const conversations = await Conversation.find({
         workspace: workspace._id,
@@ -1150,16 +1150,18 @@ export async function getTotalUnreadCount(userId) {
 
     if (total > 0) {
         const convIds = conversations.map((c) => c._id);
-        await ChatMessage.updateMany(
-            {
-                conversation: { $in: convIds },
-                sender: { $ne: userId },
-                "deliveredTo.user": { $ne: userId },
-            },
-            {
-                $push: { deliveredTo: { user: userId, deliveredAt: new Date() } },
-            }
-        );
+        setImmediate(() => {
+            ChatMessage.updateMany(
+                {
+                    conversation: { $in: convIds },
+                    sender: { $ne: userId },
+                    "deliveredTo.user": { $ne: userId },
+                },
+                {
+                    $push: { deliveredTo: { user: userId, deliveredAt: new Date() } },
+                }
+            ).catch(() => {});
+        });
     }
 
     return { unreadCount: total };

@@ -13,6 +13,7 @@ import { calculateAllLeaveBalances } from "../leave/leave.service.js";
 import { resolvePlanConfig } from "../workspace/plan.service.js";
 import { ApiError } from "../../utils/ApiError.js";
 import { evaluateSafeArithmetic } from "../../utils/security.js";
+import { getOrLoadTtl } from "../../utils/ttlCache.js";
 import { getDateInTimezone } from "../../utils/timezone.js";
 import { buildCsvBuffer, buildXlsxBuffer, sanitizeFilenameSlug } from "../../utils/export.js";
 
@@ -436,26 +437,28 @@ export function calculateEmployeePayroll(components, context) {
 // -------------------------------------------------------------------
 
 export async function getComponents(workspaceId) {
-    let comps = await SalaryComponent.find({ workspace: workspaceId }).sort({ createdAt: 1 });
+    return getOrLoadTtl(`comps:${workspaceId}`, 30000, async () => {
+        let comps = await SalaryComponent.find({ workspace: workspaceId }).sort({ createdAt: 1 }).lean();
 
-    // Auto-seed default components if workspace has 0 components
-    if (!comps || comps.length === 0) {
-        const seedPayload = DEFAULT_WORKSPACE_COMPONENTS.map((item) => ({
-            ...item,
-            workspace: workspaceId,
-        }));
-        await SalaryComponent.insertMany(seedPayload);
-        comps = await SalaryComponent.find({ workspace: workspaceId }).sort({ createdAt: 1 });
-    } else {
-        // Ensure system Basic Salary is always enabled
-        const inactiveBasic = comps.find((c) => c.code === "BASIC" && c.isSystem && c.status !== "active");
-        if (inactiveBasic) {
-            inactiveBasic.status = "active";
-            await inactiveBasic.save();
+        // Auto-seed default components if workspace has 0 components
+        if (!comps || comps.length === 0) {
+            const seedPayload = DEFAULT_WORKSPACE_COMPONENTS.map((item) => ({
+                ...item,
+                workspace: workspaceId,
+            }));
+            await SalaryComponent.insertMany(seedPayload);
+            comps = await SalaryComponent.find({ workspace: workspaceId }).sort({ createdAt: 1 }).lean();
+        } else {
+            // Ensure system Basic Salary is always enabled
+            const inactiveBasic = comps.find((c) => c.code === "BASIC" && c.isSystem && c.status !== "active");
+            if (inactiveBasic) {
+                await SalaryComponent.updateOne({ _id: inactiveBasic._id }, { $set: { status: "active" } });
+                inactiveBasic.status = "active";
+            }
         }
-    }
 
-    return comps;
+        return comps;
+    });
 }
 
 export async function createComponent(workspaceId, data) {

@@ -109,8 +109,8 @@ export async function assertUserWorkspaceNotRevoked(userOrId) {
     const userId = typeof userOrId === "string" ? userOrId : userOrId?._id;
     if (!userId) return;
     const wsState = await getOrLoadTtl(`revoked:${userId.toString()}`, 30000, async () => {
-        const { getWorkspaceForUser } = await import("../workspace/workspace.service.js");
-        const ws = await getWorkspaceForUser(userId);
+        const { getWorkspaceReadOnly } = await import("../workspace/workspace.service.js");
+        const ws = await getWorkspaceReadOnly(userId);
         return ws
             ? {
                   accessRevoked: Boolean(ws.accessRevoked),

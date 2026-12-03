@@ -82,7 +82,7 @@ export function requestTraceMiddleware(req, res, next) {
     if (req.method && !["GET", "HEAD", "OPTIONS"].includes(req.method.toUpperCase())) {
         // Clear short-lived read caches after mutating requests finish so changes reflect immediately
         res.on("finish", () => {
-            const prefixes = ["revoked:", "session:", "hasHR:", "ws_me:", "ws_logo:", "bi:", "att_sum:"];
+            const prefixes = ["revoked:", "session:", "hasHR:", "ws_me:", "ws_logo:", "ws_uid:", "ws_ro:", "caller_ctx:", "comps:", "bi:", "att_sum:"];
             clearTtlByPrefixes(prefixes);
             import("../../services/cache/cache.service.js")
                 .then(({ cacheInvalidatePrefixes }) => cacheInvalidatePrefixes(prefixes))

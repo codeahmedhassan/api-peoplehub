@@ -3,7 +3,7 @@ import { Notification } from "../../model/notification/notification.model.js";
 import { Workspace } from "../../model/workspace/workspace.model.js";
 import { Employee } from "../../model/employee/employee.model.js";
 import { User } from "../../model/auth/auth.model.js";
-import { getWorkspaceForUser } from "../workspace/workspace.service.js";
+import { getWorkspaceForUser, getWorkspaceReadOnly } from "../workspace/workspace.service.js";
 import { resolvePlanConfig } from "../workspace/plan.service.js";
 import { getDateInTimezone } from "../../utils/timezone.js";
 import { ApiError } from "../../utils/ApiError.js";
@@ -205,7 +205,7 @@ const probationSweepCache = new Map();
 const PROBATION_SWEEP_TTL_MS = 30 * 60 * 1000;
 
 export async function getUserNotifications(userId, options = {}) {
-    const workspace = await getWorkspaceForUser(userId);
+    const workspace = await getWorkspaceReadOnly(userId);
     if (!workspace) {
         return {
             notifications: [],

@@ -5,8 +5,9 @@ import { Employee } from "../../model/employee/employee.model.js";
 import { EmployeeCounter } from "../../model/employee/counter.model.js";
 import { EmployeeActivity } from "../../model/employee/activity.model.js";
 import { EmployeeCorrectionRequest } from "../../model/employee/correctionRequest.model.js";
-import { getWorkspaceOrThrow } from "../workspace/workspace.service.js";
+import { getWorkspaceOrThrow, getWorkspaceOrThrowReadOnly } from "../workspace/workspace.service.js";
 import { getOrSetRequestCache } from "../../utils/requestContext.js";
+import { getOrLoadTtl } from "../../utils/ttlCache.js";
 import { Workspace } from "../../model/workspace/workspace.model.js";
 import { User } from "../../model/auth/auth.model.js";
 import { AttendanceRecord } from "../../model/attendance/attendance.model.js";
@@ -1561,70 +1562,74 @@ export async function createEmployee(userId, body, files = []) {
 }
 
 export async function getCallerRoleContext(userId, workspace) {
-    const caller = await getOrSetRequestCache(`auth_user_lean:${userId}`, () =>
-        User.findById(userId)
-            .select("-activeSessions -notificationPreferences -legalAcceptance")
-            .lean()
+    return getOrSetRequestCache(`caller_ctx_req:${workspace._id}:${userId}`, () =>
+        getOrLoadTtl(`caller_ctx:${workspace._id}:${userId}`, 20000, async () => {
+            const caller = await getOrSetRequestCache(`auth_user_lean:${userId}`, () =>
+                User.findById(userId)
+                    .select("-activeSessions -notificationPreferences -legalAcceptance")
+                    .lean()
+            );
+            if (!caller) throw ApiError.unauthorized("User no longer exists");
+
+            const callerEmployee = await getOrSetRequestCache(`caller_emp_lean:${workspace._id}:${userId}`, () =>
+                Employee.findOne({
+                    workspace: workspace._id,
+                    $or: [{ linkedUser: userId }, { loginEmail: caller.email }],
+                }).select("-avatar -documents -salaryHistory -disciplinaryRecords -education -experience -certificates -vettingChecks -confidentialNotes -bankAccountNumber -taxIdentifier").lean()
+            );
+
+            let isOwner = false;
+            if (workspace.owner) {
+                isOwner = workspace.owner.toString() === userId.toString();
+            }
+
+            const roleStr = String(caller.role || "").toLowerCase().trim();
+            const systemRoleStr = String(caller.systemRole || callerEmployee?.systemRole || "").toLowerCase().trim();
+            const isExplicitLowPrivilege = systemRoleStr === "employee" || systemRoleStr === "viewer";
+
+            const isHrExplicit = Boolean(
+                roleStr === "hr" ||
+                roleStr === "hr manager" ||
+                roleStr === "hr generalist" ||
+                systemRoleStr === "hr" ||
+                callerEmployee?.systemRole === "HR" ||
+                (!isExplicitLowPrivilege && /\bhr\b|human resource/i.test(callerEmployee?.designation || ""))
+            );
+
+            let isCEO = !isHrExplicit && Boolean(
+                isOwner ||
+                roleStr === "founder / ceo" ||
+                roleStr === "founder" ||
+                roleStr === "ceo" ||
+                roleStr === "administrator" ||
+                systemRoleStr === "admin"
+            );
+
+            let isHR = Boolean(
+                !isCEO && (
+                    isHrExplicit ||
+                    Boolean(callerEmployee?.permissions?.employees?.create && callerEmployee?.permissions?.leave?.approve)
+                )
+            );
+
+            const isManager = Boolean(
+                !isCEO && !isHR && !isExplicitLowPrivilege && (
+                    roleStr === "manager" ||
+                    systemRoleStr === "manager" ||
+                    callerEmployee?.systemRole === "Manager" ||
+                    /manager|supervisor/i.test(callerEmployee?.designation || "")
+                )
+            );
+
+            return {
+                caller,
+                callerEmployee,
+                isCEO,
+                isHR,
+                isManager,
+            };
+        })
     );
-    if (!caller) throw ApiError.unauthorized("User no longer exists");
-
-    const callerEmployee = await getOrSetRequestCache(`caller_emp_lean:${workspace._id}:${userId}`, () =>
-        Employee.findOne({
-            workspace: workspace._id,
-            $or: [{ linkedUser: userId }, { loginEmail: caller.email }],
-        }).select("-documents -salaryHistory -disciplinaryRecords -education -experience -certificates -vettingChecks -confidentialNotes -bankAccountNumber -taxIdentifier").lean()
-    );
-
-    let isOwner = false;
-    if (workspace.owner) {
-        isOwner = workspace.owner.toString() === userId.toString();
-    }
-
-    const roleStr = String(caller.role || "").toLowerCase().trim();
-    const systemRoleStr = String(caller.systemRole || callerEmployee?.systemRole || "").toLowerCase().trim();
-    const isExplicitLowPrivilege = systemRoleStr === "employee" || systemRoleStr === "viewer";
-
-    const isHrExplicit = Boolean(
-        roleStr === "hr" ||
-        roleStr === "hr manager" ||
-        roleStr === "hr generalist" ||
-        systemRoleStr === "hr" ||
-        callerEmployee?.systemRole === "HR" ||
-        (!isExplicitLowPrivilege && /\bhr\b|human resource/i.test(callerEmployee?.designation || ""))
-    );
-
-    let isCEO = !isHrExplicit && Boolean(
-        isOwner ||
-        roleStr === "founder / ceo" ||
-        roleStr === "founder" ||
-        roleStr === "ceo" ||
-        roleStr === "administrator" ||
-        systemRoleStr === "admin"
-    );
-
-    let isHR = Boolean(
-        !isCEO && (
-            isHrExplicit ||
-            Boolean(callerEmployee?.permissions?.employees?.create && callerEmployee?.permissions?.leave?.approve)
-        )
-    );
-
-    const isManager = Boolean(
-        !isCEO && !isHR && !isExplicitLowPrivilege && (
-            roleStr === "manager" ||
-            systemRoleStr === "manager" ||
-            callerEmployee?.systemRole === "Manager" ||
-            /manager|supervisor/i.test(callerEmployee?.designation || "")
-        )
-    );
-
-    return {
-        caller,
-        callerEmployee,
-        isCEO,
-        isHR,
-        isManager,
-    };
 }
 
 export async function getOperationalReviewers(workspace, { excludeUserId = null, forceCeo = false } = {}) {
@@ -1669,7 +1674,7 @@ export async function getOperationalReviewers(workspace, { excludeUserId = null,
 }
 
 export async function listEmployees(userId, options = {}) {
-    const workspace = await getWorkspaceOrThrow(userId);
+    const workspace = await getWorkspaceOrThrowReadOnly(userId);
     const { caller, callerEmployee, isCEO, isHR, isManager } = await getCallerRoleContext(userId, workspace);
 
     let filter = { workspace: workspace._id };
@@ -1703,16 +1708,13 @@ export async function listEmployees(userId, options = {}) {
         query = query.limit(limit);
     }
 
-    const [employees, total] = await Promise.all([
+    const { calculateEmployeePayroll, getComponents } = await import("../payroll/payroll.service.js");
+
+    const [employees, total, activeComps] = await Promise.all([
         query.lean(),
         Employee.countDocuments(filter),
+        getComponents(workspace._id).catch(() => []),
     ]);
-
-    const { calculateEmployeePayroll, getComponents } = await import("../payroll/payroll.service.js");
-    let activeComps = [];
-    try {
-        activeComps = await getComponents(workspace._id);
-    } catch {}
 
     let mapped = employees.map((e) => {
         const { documents, ...rest } = e;

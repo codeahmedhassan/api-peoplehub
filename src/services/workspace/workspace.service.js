@@ -4,6 +4,7 @@ import { User } from "../../model/auth/auth.model.js";
 import { Employee } from "../../model/employee/employee.model.js";
 import { ApiError } from "../../utils/ApiError.js";
 import { getOrSetRequestCache } from "../../utils/requestContext.js";
+import { getOrLoadTtl } from "../../utils/ttlCache.js";
 import { calculateWorkspaceStorageBytes } from "./plan.service.js";
 
 export async function setupWorkspace(userId, payload) {
@@ -45,34 +46,71 @@ export async function setupWorkspace(userId, payload) {
 
 export async function getWorkspaceForUser(userId) {
     if (!userId) return null;
-    const key = `workspace_for_user:${userId.toString()}`;
+    const userIdStr = userId.toString();
+    const key = `workspace_for_user:${userIdStr}`;
     return getOrSetRequestCache(key, async () => {
-        const user = await User.findById(userId).select("workspaceId email").lean();
-        if (!user) return null;
+        const cachedWsId = await getOrLoadTtl(`ws_uid:${userIdStr}`, 60000, async () => {
+            const user = await User.findById(userIdStr).select("workspaceId email").lean();
+            if (!user) return null;
 
-        // 1. Check if they own a workspace
-        const ownedWorkspace = await Workspace.findOne({ owner: userId });
-        if (ownedWorkspace) return ownedWorkspace;
+            const owned = await Workspace.findOne({ owner: userIdStr }).select("_id").lean();
+            if (owned?._id) return owned._id.toString();
 
-        // 2. Check if they are an employee linked to a workspace
-        if (user.workspaceId) {
-            return await Workspace.findById(user.workspaceId);
-        }
+            if (user.workspaceId) return user.workspaceId.toString();
 
-        // 3. Check if user is a member of any workspace
-        const memberWorkspace = await Workspace.findOne({ "members.user": userId });
-        if (memberWorkspace) return memberWorkspace;
+            const member = await Workspace.findOne({ "members.user": userIdStr }).select("_id").lean();
+            if (member?._id) return member._id.toString();
 
-        // 4. Check if employee record belongs to a workspace
-        const linkedEmp = await Employee.findOne({
-            $or: [{ linkedUser: userId }, { loginEmail: user.email?.toLowerCase() }],
-        }).select("workspace").lean();
-        if (linkedEmp?.workspace) {
-            return await Workspace.findById(linkedEmp.workspace);
-        }
+            const linkedEmp = await Employee.findOne({
+                $or: [{ linkedUser: userIdStr }, { loginEmail: user.email?.toLowerCase() }],
+            }).select("workspace").lean();
+            return linkedEmp?.workspace ? linkedEmp.workspace.toString() : null;
+        });
 
-        return null;
+        if (!cachedWsId) return null;
+        return await Workspace.findById(cachedWsId);
     });
+}
+
+/**
+ * High-speed read-only Workspace lookup cached in memory (invalidated on mutations).
+ * Avoids Mongoose document hydration and extra round-trips on hot GET endpoints.
+ */
+export async function getWorkspaceReadOnly(userId) {
+    if (!userId) return null;
+    const userIdStr = userId.toString();
+    return getOrSetRequestCache(`workspace_ro:${userIdStr}`, () =>
+        getOrLoadTtl(`ws_ro:${userIdStr}`, 20000, async () => {
+            const wsId = await getOrLoadTtl(`ws_uid:${userIdStr}`, 60000, async () => {
+                const user = await User.findById(userIdStr).select("workspaceId email").lean();
+                if (!user) return null;
+
+                const owned = await Workspace.findOne({ owner: userIdStr }).select("_id").lean();
+                if (owned?._id) return owned._id.toString();
+
+                if (user.workspaceId) return user.workspaceId.toString();
+
+                const member = await Workspace.findOne({ "members.user": userIdStr }).select("_id").lean();
+                if (member?._id) return member._id.toString();
+
+                const linkedEmp = await Employee.findOne({
+                    $or: [{ linkedUser: userIdStr }, { loginEmail: user.email?.toLowerCase() }],
+                }).select("workspace").lean();
+                return linkedEmp?.workspace ? linkedEmp.workspace.toString() : null;
+            });
+
+            if (!wsId) return null;
+            return await Workspace.findById(wsId).lean();
+        })
+    );
+}
+
+export async function getWorkspaceOrThrowReadOnly(userId) {
+    const workspace = await getWorkspaceReadOnly(userId);
+    if (!workspace) {
+        throw ApiError.forbidden("No workspace found");
+    }
+    return workspace;
 }
 
 async function assertWorkspaceAdminAuthority(userId, workspace, { requireCeo = false } = {}) {
@@ -1102,8 +1140,10 @@ export async function getWorkspaceOrThrow(userId) {
 }
 
 export async function getEmployeeIdSettings(userId) {
-    const workspace = await getWorkspaceOrThrow(userId);
-    const user = await User.findById(userId);
+    const [workspace, user] = await Promise.all([
+        getWorkspaceOrThrowReadOnly(userId),
+        User.findById(userId).select("role systemRole email").lean(),
+    ]);
 
     const isOwner = Boolean(workspace.owner && workspace.owner.toString() === userId.toString());
     const roleStr = (user?.role || "").toLowerCase();
@@ -1149,7 +1189,9 @@ export async function getEmployeeIdSettings(userId) {
     const counterDoc = await EmployeeCounter.findOne({ workspace: workspace._id }).lean();
     const currentSequence = counterDoc?.sequence || 0;
 
-    const safeWs = workspace.toSafeJSON();
+    const safeWs = typeof workspace.toSafeJSON === "function"
+        ? workspace.toSafeJSON()
+        : Workspace.schema.methods.toSafeJSON.call(workspace);
     const rawConfig = safeWs.employeeIdConfig || {};
 
     const mergedBranchCodes = {
