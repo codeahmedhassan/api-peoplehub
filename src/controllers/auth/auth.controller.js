@@ -37,10 +37,12 @@ import { COOKIE_NAMES } from "../../constants/index.js";
 import { parseUserAgent, parseClientIp, maskEmail } from "../../utils/userAgent.js";
 import { User } from "../../model/auth/auth.model.js";
 import { eventEngine } from "../../services/observability/eventEngine.service.js";
+import { verifyTurnstileToken } from "../../utils/turnstile.js";
 
 export const signup = asyncHandler(async (req, res) => {
     const clientIpInfo = parseClientIp(req);
     const ipAddress = typeof clientIpInfo === "string" ? clientIpInfo : clientIpInfo?.ip || "";
+    await verifyTurnstileToken(req.body?.turnstileToken, ipAddress);
     const { user, pendingToken } = await registerUser({ ...req.body, ipAddress });
 
     eventEngine.trackEvent({

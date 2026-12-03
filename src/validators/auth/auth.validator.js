@@ -39,6 +39,8 @@ export const signupSchema = Joi.object({
     privacy: Joi.boolean().valid(true).required().messages({
         "any.only": "You must accept the Privacy Policy",
     }),
+
+    turnstileToken: Joi.string().trim().max(4096).allow("").optional(),
 });
 
 export const verifyEmailSchema = Joi.object({

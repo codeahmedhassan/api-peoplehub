@@ -18,6 +18,10 @@ import {
     superAdminListFeedbacksController,
     superAdminUpdateFeedbackController,
 } from "../../controllers/feedback/feedback.controller.js";
+import {
+    superAdminListContactsController,
+    superAdminUpdateContactController,
+} from "../../controllers/public/contactInquiry.controller.js";
 import superAdminObservabilityRoutes from "./superAdminObservability.routes.js";
 import { requireSuperAdminAuth } from "../../middleware/superAdmin/superAdmin.middleware.js";
 import { superAdminLoginLimiter } from "../../middleware/rateLimit/rateLimit.middleware.js";
@@ -43,6 +47,12 @@ router.patch("/workspaces/:id/plan", requireSuperAdminAuth, updateWorkspacePlanC
 router.post("/workspaces/:id/follow-up", requireSuperAdminAuth, sendPaymentFollowUpController);
 router.post("/workspaces/:id/revoke-access", requireSuperAdminAuth, revokeWorkspaceAccessController);
 router.post("/workspaces/:id/restore-access", requireSuperAdminAuth, restoreWorkspaceAccessController);
+
+// -------------------------------------------------------------------
+// Contact Inquiries Management
+// -------------------------------------------------------------------
+router.get("/contacts", requireSuperAdminAuth, superAdminListContactsController);
+router.patch("/contacts/:id", requireSuperAdminAuth, superAdminUpdateContactController);
 
 // -------------------------------------------------------------------
 // Feedbacks, Reports & Suggestions Management
