@@ -134,6 +134,26 @@ export async function checkExpiringProbations(workspaceId) {
 
         let notifiedCount = 0;
 
+        // Batch check existing notifications across all candidate employees & recipients cleanly (eliminates N*M queries)
+        const empObjectIds = employees.map((e) => e._id);
+        const recipientIds = recipients.map((r) => r._id);
+        const existingNotifs = await Notification.find({
+            workspace: workspaceId,
+            recipient: { $in: recipientIds },
+            type: "employee_update",
+            "metadata.employeeId": { $in: empObjectIds },
+            "metadata.action": "probation_ending",
+        })
+            .select("recipient metadata.employeeId metadata.probationEndDate")
+            .lean();
+
+        const existingKeys = new Set(
+            existingNotifs.map(
+                (n) => `${n.recipient?.toString()}::${n.metadata?.employeeId?.toString()}::${n.metadata?.probationEndDate || ""}`
+            )
+        );
+
+        const toInsert = [];
         for (const emp of employees) {
             const endDate = new Date(emp.probationEndDate);
             const endDateStr = endDate.toISOString().slice(0, 10);
@@ -148,18 +168,11 @@ export async function checkExpiringProbations(workspaceId) {
                 : `is ending in ${diffDays} day${diffDays === 1 ? "" : "s"} (${endDateStr})`;
 
             for (const recipient of recipients) {
-                const existing = await Notification.findOne({
-                    workspace: workspaceId,
-                    recipient: recipient._id,
-                    type: "employee_update",
-                    "metadata.employeeId": emp._id,
-                    "metadata.action": "probation_ending",
-                    "metadata.probationEndDate": endDateStr,
-                });
+                const dedupKey = `${recipient._id.toString()}::${emp._id.toString()}::${endDateStr}`;
+                if (existingKeys.has(dedupKey)) continue;
+                existingKeys.add(dedupKey);
 
-                if (existing) continue;
-
-                await Notification.create({
+                toInsert.push({
                     workspace: workspaceId,
                     recipient: recipient._id,
                     title: `Probation Ending: ${emp.firstName} ${emp.lastName}`,
@@ -173,8 +186,12 @@ export async function checkExpiringProbations(workspaceId) {
                         probationEndDate: endDateStr,
                     },
                 });
-                notifiedCount++;
             }
+        }
+
+        if (toInsert.length > 0) {
+            await Notification.insertMany(toInsert, { ordered: false }).catch(() => {});
+            notifiedCount = toInsert.length;
         }
 
         return { checked: employees.length, notified: notifiedCount };
@@ -187,10 +204,14 @@ export async function checkExpiringProbations(workspaceId) {
 const probationSweepCache = new Map();
 const PROBATION_SWEEP_TTL_MS = 30 * 60 * 1000;
 
-export async function getUserNotifications(userId) {
+export async function getUserNotifications(userId, options = {}) {
     const workspace = await getWorkspaceForUser(userId);
     if (!workspace) {
-        return { notifications: [], unreadCount: 0 };
+        return {
+            notifications: [],
+            unreadCount: 0,
+            pagination: { page: 1, limit: 40, total: 0, totalPages: 0 },
+        };
     }
 
     // Run probation notification sweep at most once per 30 mins in background without blocking notification fetch
@@ -201,20 +222,26 @@ export async function getUserNotifications(userId) {
         checkExpiringProbations(workspace._id).catch(() => {});
     }
 
+    const page = Math.max(1, Number(options.page) || 1);
+    const limit = Math.min(100, Math.max(1, Number(options.limit) || 40));
+    const skip = (page - 1) * limit;
+
     const filter = {
         workspace: workspace._id,
         $or: [{ recipient: userId }, { recipient: null }],
     };
 
-    const [notifications, unreadCount] = await Promise.all([
+    const [notifications, unreadCount, total] = await Promise.all([
         Notification.find(filter)
             .sort({ createdAt: -1 })
-            .limit(40)
+            .skip(skip)
+            .limit(limit)
             .lean(),
         Notification.countDocuments({
             ...filter,
             isRead: false,
         }),
+        Notification.countDocuments(filter),
     ]);
 
     const mapped = notifications.map((n) => ({
@@ -228,7 +255,16 @@ export async function getUserNotifications(userId) {
         createdAt: n.createdAt,
     }));
 
-    return { notifications: mapped, unreadCount };
+    return {
+        notifications: mapped,
+        unreadCount,
+        pagination: {
+            page,
+            limit,
+            total,
+            totalPages: Math.ceil(total / limit),
+        },
+    };
 }
 
 export async function markNotificationAsRead(userId, notificationId) {

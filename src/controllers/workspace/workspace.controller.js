@@ -36,8 +36,8 @@ export const setupWorkspaceController = asyncHandler(async (req, res) => {
 });
 
 export const getMyWorkspaceController = asyncHandler(async (req, res) => {
-    const { getOrLoadTtl } = await import("../../utils/ttlCache.js");
-    const payload = await getOrLoadTtl(`ws_me:${req.userId}`, 6000, async () => {
+    const { cacheGetOrLoad } = await import("../../services/cache/cache.service.js");
+    const payload = await cacheGetOrLoad(`ws_me:${req.userId}`, 6000, async () => {
         const [workspace, user] = await Promise.all([
             getWorkspaceForUser(req.userId),
             User.findById(req.userId).select("-activeSessions -notificationPreferences -legalAcceptance").lean(),
@@ -56,7 +56,7 @@ export const getMyWorkspaceController = asyncHandler(async (req, res) => {
         if (workspace) {
             const { Employee } = await import("../../model/employee/employee.model.js");
             const [hrDetected, emp] = await Promise.all([
-                getOrLoadTtl(`hasHR:${workspace._id}`, 30000, () => checkWorkspaceHasHR(workspace._id, workspace.owner)),
+                cacheGetOrLoad(`hasHR:${workspace._id}`, 30000, () => checkWorkspaceHasHR(workspace._id, workspace.owner)),
                 user
                     ? Employee.findOne({
                           workspace: workspace._id,

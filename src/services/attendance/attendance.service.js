@@ -633,33 +633,56 @@ export async function markAttendance(userId, body) {
     const results = [];
     const errors = [];
 
+    const validEntries = [];
     for (const entry of body.records) {
-        try {
-            if (!entry.date) continue;
-            if (entry.date > todayStr) {
-                errors.push({
-                    employeeId: entry.employeeId,
-                    date: entry.date,
-                    message: `Cannot mark attendance for upcoming or future dates (today is ${todayStr}).`,
-                });
-                continue;
-            }
-
-            // Resolve employee by employeeId (e.g. EMP-00125)
-            const employee = await Employee.findOne({
-                workspace: workspace._id,
+        if (!entry.date) continue;
+        if (entry.date > todayStr) {
+            errors.push({
                 employeeId: entry.employeeId,
+                date: entry.date,
+                message: `Cannot mark attendance for upcoming or future dates (today is ${todayStr}).`,
             });
+            continue;
+        }
+        validEntries.push(entry);
+    }
+
+    if (validEntries.length === 0) {
+        return { results, errors };
+    }
+
+    // Preload matching employees and existing attendance records in 2 bulk queries (eliminates N+1 queries)
+    const reqEmpIds = Array.from(new Set(validEntries.map((e) => e.employeeId)));
+    const reqDates = Array.from(new Set(validEntries.map((e) => e.date)));
+
+    const matchedEmployees = await Employee.find({
+        workspace: workspace._id,
+        employeeId: { $in: reqEmpIds },
+    }).lean();
+    const empByCode = new Map(matchedEmployees.map((e) => [e.employeeId, e]));
+
+    const matchedEmpObjIds = matchedEmployees.map((e) => e._id);
+    const existingRecords = await AttendanceRecord.find({
+        workspace: workspace._id,
+        employee: { $in: matchedEmpObjIds },
+        date: { $in: reqDates },
+    }).lean();
+    const existingByEmpDate = new Map(
+        existingRecords.map((r) => [`${r.employee.toString()}::${r.date}`, r])
+    );
+
+    const bulkOps = [];
+    const queuedEntries = [];
+
+    for (const entry of validEntries) {
+        try {
+            const employee = empByCode.get(entry.employeeId);
             if (!employee) {
                 errors.push({ employeeId: entry.employeeId, date: entry.date, message: "Employee not found" });
                 continue;
             }
 
-            const existing = await AttendanceRecord.findOne({
-                workspace: workspace._id,
-                employee: employee._id,
-                date: entry.date,
-            });
+            const existing = existingByEmpDate.get(`${employee._id.toString()}::${entry.date}`);
 
             const set = {
                 workspace: workspace._id,
@@ -732,16 +755,33 @@ export async function markAttendance(userId, body) {
                 set.deviceMarkedAt = existing.checkIn || existing.deviceMarkedAt || existing.updatedAt;
             }
 
-            const updated = await AttendanceRecord.findOneAndUpdate(
-                { workspace: workspace._id, employee: employee._id, date: entry.date },
-                { $set: set },
-                { new: true, upsert: true, setDefaultsOnInsert: true }
-            );
-
-            results.push({ employeeId: entry.employeeId, date: entry.date, id: updated._id });
+            bulkOps.push({
+                updateOne: {
+                    filter: { workspace: workspace._id, employee: employee._id, date: entry.date },
+                    update: { $set: set },
+                    upsert: true,
+                },
+            });
+            queuedEntries.push({
+                employeeId: entry.employeeId,
+                date: entry.date,
+                existingId: existing?._id || null,
+            });
         } catch (err) {
             errors.push({ employeeId: entry.employeeId, date: entry.date, message: err.message });
         }
+    }
+
+    if (bulkOps.length > 0) {
+        const writeRes = await AttendanceRecord.bulkWrite(bulkOps, { ordered: false });
+        const upsertedIds = writeRes?.upsertedIds || {};
+        queuedEntries.forEach((item, idx) => {
+            results.push({
+                employeeId: item.employeeId,
+                date: item.date,
+                id: item.existingId || upsertedIds[idx] || null,
+            });
+        });
     }
 
     return { results, errors };
@@ -789,14 +829,24 @@ export async function rollupWorkspace(workspace, dates, options = {}) {
 
     let created = 0;
 
+    // Preload existing records across all dates in 1 query (eliminates N+1 per date)
+    const allExistingRecords = dates.length > 0
+        ? await AttendanceRecord.find({
+              workspace: workspaceId,
+              date: { $in: dates },
+          })
+              .select("_id employee status date")
+              .lean()
+        : [];
+    const existingByDate = new Map();
+    for (const r of allExistingRecords) {
+        if (!existingByDate.has(r.date)) existingByDate.set(r.date, []);
+        existingByDate.get(r.date).push(r);
+    }
+
     for (const date of dates) {
         // Which employees already have a non-unmarked record on this date?
-        const existing = await AttendanceRecord.find({
-            workspace: workspaceId,
-            date,
-        })
-            .select("_id employee status")
-            .lean();
+        const existing = existingByDate.get(date) || [];
         const have = new Set(
             existing
                 .filter((r) => r.status && r.status !== "unmarked")
@@ -1006,7 +1056,7 @@ export async function runHourlyRollupSweep() {
     const allWorkspaces = await Workspace.find().lean();
     let workspacesProcessed = 0;
 
-    for (const ws of allWorkspaces) {
+    const processWorkspace = async (ws) => {
         const today = getDateInTimezone(new Date(), ws.timezone);
         const last = ws.attendance?.lastRollupDate;
 
@@ -1027,7 +1077,7 @@ export async function runHourlyRollupSweep() {
                     );
                 } catch {}
             }
-            continue;
+            return false;
         }
 
         try {
@@ -1045,11 +1095,22 @@ export async function runHourlyRollupSweep() {
             }
 
             const cutoffRes = await autoMarkAbsentAfterCutoffForWorkspace(ws, today, { force: true });
-            if (processed || (cutoffRes.created && cutoffRes.created > 0)) {
-                workspacesProcessed += 1;
-            }
+            return Boolean(processed || (cutoffRes.created && cutoffRes.created > 0));
         } catch (err) {
             console.error(`[rollup] failed for workspace ${ws._id}:`, err.message);
+            return false;
+        }
+    };
+
+    // Process workspaces in concurrent chunks of 5 instead of serial N-workspace loop
+    const CHUNK_SIZE = 5;
+    for (let i = 0; i < allWorkspaces.length; i += CHUNK_SIZE) {
+        const batch = allWorkspaces.slice(i, i + CHUNK_SIZE);
+        const results = await Promise.allSettled(batch.map((ws) => processWorkspace(ws)));
+        for (const r of results) {
+            if (r.status === "fulfilled" && r.value) {
+                workspacesProcessed += 1;
+            }
         }
     }
 

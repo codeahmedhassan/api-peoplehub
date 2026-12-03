@@ -199,4 +199,7 @@ userSchema.methods.toSafeJSON = function () {
     };
 };
 
+userSchema.index({ workspaceId: 1, systemRole: 1, status: 1 });
+userSchema.index({ workspaceId: 1, role: 1 });
+
 export const User = model("User", userSchema);

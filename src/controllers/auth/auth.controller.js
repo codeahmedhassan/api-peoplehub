@@ -188,8 +188,8 @@ export const sessionController = asyncHandler(async (req, res) => {
     if (accessToken) {
         try {
             const payload = verifyAccessToken(accessToken);
-            const { getOrLoadTtl } = await import("../../utils/ttlCache.js");
-            const cachedSession = await getOrLoadTtl(`session:${payload.sub}:${payload.ver ?? 0}`, 6000, async () => {
+            const { cacheGetOrLoad } = await import("../../services/cache/cache.service.js");
+            const cachedSession = await cacheGetOrLoad(`session:${payload.sub}:${payload.ver ?? 0}`, 6000, async () => {
                 const user = await getSessionUser(payload.sub);
                 if (!user || (payload.ver ?? 0) !== (user.tokenVersion ?? 0)) {
                     return { revoked: true };

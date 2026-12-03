@@ -19,6 +19,7 @@ export function createS3Client() {
 
     const config = {
         region: env.s3.region,
+        maxAttempts: 2,
     };
 
     if (accessKeyId && secretAccessKey) {
@@ -39,6 +40,14 @@ function getClient() {
     return client;
 }
 
+const S3_OPERATION_TIMEOUT_MS = Number(process.env.S3_TIMEOUT_MS) || 20_000;
+
+function sendWithTimeout(command, timeoutMs = S3_OPERATION_TIMEOUT_MS) {
+    return getClient().send(command, {
+        abortSignal: AbortSignal.timeout(timeoutMs),
+    });
+}
+
 /**
  * Upload an encrypted blob to S3.
  * - No metadata is stored (prevents leaking filename / mime via S3).
@@ -48,31 +57,33 @@ function getClient() {
  *   sets an ACL and never returns a public URL.
  */
 export async function uploadEncryptedBlob(key, buffer) {
-    await getClient().send(
+    await sendWithTimeout(
         new PutObjectCommand({
             Bucket: env.s3.bucket,
             Key: key,
             Body: buffer,
             ContentType: "application/octet-stream",
-        })
+        }),
+        30_000
     );
     return key;
 }
 
 export async function uploadBlob(key, buffer, contentType = "application/octet-stream") {
-    await getClient().send(
+    await sendWithTimeout(
         new PutObjectCommand({
             Bucket: env.s3.bucket,
             Key: key,
             Body: buffer,
             ContentType: contentType,
-        })
+        }),
+        30_000
     );
     return key;
 }
 
 export async function copyBlob(sourceKey, targetKey) {
-    await getClient().send(
+    await sendWithTimeout(
         new CopyObjectCommand({
             Bucket: env.s3.bucket,
             CopySource: `${env.s3.bucket}/${sourceKey}`,
@@ -83,20 +94,22 @@ export async function copyBlob(sourceKey, targetKey) {
 }
 
 export async function deleteEncryptedBlob(key) {
-    await getClient().send(
+    await sendWithTimeout(
         new DeleteObjectCommand({
             Bucket: env.s3.bucket,
             Key: key,
-        })
+        }),
+        15_000
     );
 }
 
 export async function getEncryptedBlob(key) {
-    const res = await getClient().send(
+    const res = await sendWithTimeout(
         new GetObjectCommand({
             Bucket: env.s3.bucket,
             Key: key,
-        })
+        }),
+        25_000
     );
     const byteArray = await res.Body.transformToByteArray();
     return Buffer.from(byteArray);

@@ -596,25 +596,32 @@ export async function calculateEmployeeLeaveAndAbsenceBreakdown(
     fromIso,
     toIso,
     effectiveWorkingDays,
-    employeeDoc = null
+    employeeDoc = null,
+    preloaded = null
 ) {
     const employee = employeeDoc || await Employee.findById(employeeId).lean();
 
-    // 1. Fetch attendance records in range
-    const attendanceRecords = await AttendanceRecord.find({
-        workspace: workspace._id,
-        employee: employeeId,
-        date: { $gte: fromIso, $lte: toIso },
-    }).sort({ date: 1 }).lean();
+    // 1. Fetch attendance records in range (use preloaded array when called from batch generator)
+    const attendanceRecords = preloaded?.attendanceRecords
+        ? preloaded.attendanceRecords
+        : await AttendanceRecord.find({
+              workspace: workspace._id,
+              employee: employeeId,
+              date: { $gte: fromIso, $lte: toIso },
+          })
+              .sort({ date: 1 })
+              .lean();
 
     // 2. Fetch approved leave requests overlapping with this period
-    const approvedLeaves = await LeaveRequest.find({
-        workspace: workspace._id,
-        employee: employeeId,
-        status: "approved",
-        startDate: { $lte: toIso },
-        endDate: { $gte: fromIso },
-    }).lean();
+    const approvedLeaves = preloaded?.approvedLeaves
+        ? preloaded.approvedLeaves
+        : await LeaveRequest.find({
+              workspace: workspace._id,
+              employee: employeeId,
+              status: "approved",
+              startDate: { $lte: toIso },
+              endDate: { $gte: fromIso },
+          }).lean();
 
     // 3. Tenure in this period
     const month = fromIso.slice(0, 7);
@@ -911,7 +918,50 @@ export async function generatePayrollBatch(
         effectiveAdjustments = manualEntries;
     }
 
-    // 4. Load attendance summaries & loans for this month
+    // 4. Bulk preload attendance records, approved leaves & active loans for all target employees (eliminates N+1 queries)
+    const empObjectIds = employees.map((e) => e._id);
+    const [allMonthAttendance, allApprovedLeaves, allActiveLoans] = await Promise.all([
+        AttendanceRecord.find({
+            workspace: workspaceId,
+            employee: { $in: empObjectIds },
+            date: { $gte: fromIso, $lte: toIso },
+        })
+            .sort({ date: 1 })
+            .lean(),
+        LeaveRequest.find({
+            workspace: workspaceId,
+            employee: { $in: empObjectIds },
+            status: "approved",
+            startDate: { $lte: toIso },
+            endDate: { $gte: fromIso },
+        }).lean(),
+        EmployeeLoan.find({
+            workspace: workspaceId,
+            employee: { $in: empObjectIds },
+            status: "active",
+            remainingBalance: { $gt: 0 },
+        }).lean(),
+    ]);
+
+    const attByEmpId = new Map();
+    for (const rec of allMonthAttendance) {
+        const k = String(rec.employee);
+        if (!attByEmpId.has(k)) attByEmpId.set(k, []);
+        attByEmpId.get(k).push(rec);
+    }
+    const leavesByEmpId = new Map();
+    for (const lv of allApprovedLeaves) {
+        const k = String(lv.employee);
+        if (!leavesByEmpId.has(k)) leavesByEmpId.set(k, []);
+        leavesByEmpId.get(k).push(lv);
+    }
+    const loansByEmpId = new Map();
+    for (const ln of allActiveLoans) {
+        const k = String(ln.employee);
+        if (!loansByEmpId.has(k)) loansByEmpId.set(k, []);
+        loansByEmpId.get(k).push(ln);
+    }
+
     const entries = [];
     let batchGross = 0;
     let batchEarnings = 0;
@@ -922,6 +972,11 @@ export async function generatePayrollBatch(
     let batchCTC = 0;
 
     for (const emp of employees) {
+        const empKeyStr = String(emp._id);
+        const empPreloaded = {
+            attendanceRecords: attByEmpId.get(empKeyStr) || [],
+            approvedLeaves: leavesByEmpId.get(empKeyStr) || [],
+        };
         // Resolve employee joining date
         let empJoiningIso = fromIso;
         if (emp.joiningDate) {
@@ -978,7 +1033,8 @@ export async function generatePayrollBatch(
                 fromIso,
                 toIso,
                 empWorkingDays,
-                emp
+                emp,
+                empPreloaded
             );
             breakdownResult = breakdown;
             unpaidLeaveDays = manualAdj.unpaidLeaveDays !== undefined && manualAdj.unpaidLeaveDays !== null
@@ -1000,7 +1056,8 @@ export async function generatePayrollBatch(
                 fromIso,
                 toIso,
                 empWorkingDays,
-                emp
+                emp,
+                empPreloaded
             );
             breakdownResult = breakdown;
             presentDays = breakdown.presentDays;
@@ -1010,13 +1067,8 @@ export async function generatePayrollBatch(
             unpaidDays = breakdown.unpaidDays;
         }
 
-        // Check active loan monthly installments eligible by month
-        const activeLoans = await EmployeeLoan.find({
-            workspace: workspaceId,
-            employee: emp._id,
-            status: "active",
-            remainingBalance: { $gt: 0 },
-        });
+        // Check active loan monthly installments eligible by month (from preloaded map)
+        const activeLoans = loansByEmpId.get(empKeyStr) || [];
 
         let loanDeductionTotal = 0;
         activeLoans.forEach((l) => {
@@ -1024,16 +1076,15 @@ export async function generatePayrollBatch(
             loanDeductionTotal += Math.min(l.monthlyInstallment, l.remainingBalance);
         });
 
-        // Check short hours / early departure deductions from working days (avoid double-charging absent/leave/weekend days)
+        // Check short hours / early departure deductions from preloaded month attendance records
         let shortHoursDeductionTotal = 0;
         if (workspace?.attendance?.deductShortHours) {
-            const monthRecords = await AttendanceRecord.find({
-                workspace: workspaceId,
-                employee: emp._id,
-                date: { $gte: fromIso, $lte: toIso },
-                status: { $nin: ["absent", "holiday", "weekend", "on-leave"] },
-            }).select("deductionAmount").lean();
-            shortHoursDeductionTotal = monthRecords.reduce((sum, r) => sum + (Number(r.deductionAmount) || 0), 0);
+            const excludedStatuses = new Set(["absent", "holiday", "weekend", "on-leave"]);
+            for (const r of empPreloaded.attendanceRecords) {
+                if (!excludedStatuses.has(r.status)) {
+                    shortHoursDeductionTotal += Number(r.deductionAmount) || 0;
+                }
+            }
             shortHoursDeductionTotal = Math.round(shortHoursDeductionTotal * 100) / 100;
         }
 
@@ -1124,14 +1175,12 @@ export async function generatePayrollBatch(
             dailyRate = calculated.basicSalary / safeDenomDays;
         }
 
-        // 1b. Late Arrival Policy Deduction (if enabled in PayrollSettings)
+        // 1b. Late Arrival Policy Deduction (from preloaded month attendance records)
         if (settings.autoMarkLatePenalties) {
-            const lateCount = await AttendanceRecord.countDocuments({
-                workspace: workspaceId,
-                employee: emp._id,
-                date: { $gte: fromIso, $lte: toIso },
-                status: "late",
-            });
+            let lateCount = 0;
+            for (const r of empPreloaded.attendanceRecords) {
+                if (r.status === "late") lateCount++;
+            }
             const graceCount = Number(settings.lateArrivalGraceCount ?? 3);
             const excessLate = Math.max(0, lateCount - graceCount);
             if (excessLate > 0) {
@@ -1471,15 +1520,24 @@ function sanitizeBatch(batch, fallbackCurrency = "PKR") {
     return b;
 }
 
-export async function getBatches(workspaceId) {
-    const [batches, workspace] = await Promise.all([
+export async function getBatches(workspaceId, options = {}) {
+    const hasPagination = options.page !== undefined || options.limit !== undefined;
+    const page = hasPagination ? Math.max(1, Number(options.page) || 1) : 1;
+    const limit = hasPagination ? Math.min(100, Math.max(1, Number(options.limit) || 24)) : 100;
+    const skip = (page - 1) * limit;
+
+    const [batches, total, workspace] = await Promise.all([
         PayrollBatch.find({ workspace: workspaceId })
+            .sort({ month: -1, updatedAt: -1 })
+            .skip(hasPagination ? skip : 0)
+            .limit(limit)
             .populate({
                 path: "entries.employee",
                 select: "workEmail personalEmail loginEmail linkedUser avatar salaryCurrency currency branch workLocation taxIdentifier nationalId employmentType",
                 populate: { path: "linkedUser", select: "email" },
             })
             .lean(),
+        PayrollBatch.countDocuments({ workspace: workspaceId }),
         Workspace.findById(workspaceId).select("currency").lean(),
     ]);
     const wsCurrency = (workspace?.currency || "PKR").toUpperCase();
@@ -1492,7 +1550,14 @@ export async function getBatches(workspaceId) {
         return new Date(b.updatedAt || b.createdAt).getTime() - new Date(a.updatedAt || a.createdAt).getTime();
     });
 
-    return batches.map((b) => sanitizeBatch(b, wsCurrency));
+    const sanitized = batches.map((b) => sanitizeBatch(b, wsCurrency));
+    if (options.returnMeta) {
+        return {
+            batches: sanitized,
+            pagination: { page, limit, total, totalPages: Math.max(1, Math.ceil(total / limit)) },
+        };
+    }
+    return sanitized;
 }
 
 export async function getBatchByMonth(workspaceId, month, payFrequency) {
@@ -1620,31 +1685,50 @@ export async function disburseBatch(workspaceId, batchId) {
         e.paidAt = new Date();
     });
 
-    // Update loan balances for any deducted installments
-    for (const entry of batch.entries) {
-        const loanRec = entry.deductions.find((d) => d.code === "LOAN_REC");
-        if (loanRec && loanRec.amount > 0) {
-            const loans = await EmployeeLoan.find({
-                workspace: workspaceId,
-                employee: entry.employee,
-                status: "active",
+    // Bulk update loan balances for any deducted installments (eliminates N+1 queries)
+    const loanEmpIds = batch.entries
+        .filter((entry) => {
+            const loanRec = entry.deductions.find((d) => d.code === "LOAN_REC");
+            return loanRec && loanRec.amount > 0;
+        })
+        .map((e) => e.employee);
+
+    if (loanEmpIds.length > 0) {
+        const activeLoans = await EmployeeLoan.find({
+            workspace: workspaceId,
+            employee: { $in: loanEmpIds },
+            status: "active",
+        }).lean();
+
+        const now = new Date();
+        const loanOps = [];
+        for (const loan of activeLoans) {
+            if (loan.startMonth && loan.startMonth > batch.month) continue;
+            const deduction = Math.min(loan.monthlyInstallment, loan.remainingBalance);
+            const newRemaining = Math.max(0, loan.remainingBalance - deduction);
+            loanOps.push({
+                updateOne: {
+                    filter: { _id: loan._id },
+                    update: {
+                        $inc: { totalRepaid: deduction },
+                        $set: {
+                            remainingBalance: newRemaining,
+                            ...(newRemaining === 0 ? { status: "completed" } : {}),
+                        },
+                        $push: {
+                            deductionsHistory: {
+                                month: batch.month,
+                                amount: deduction,
+                                deductedAt: now,
+                                payrollBatchId: batch._id,
+                            },
+                        },
+                    },
+                },
             });
-            for (const loan of loans) {
-                if (loan.startMonth && loan.startMonth > batch.month) continue;
-                const deduction = Math.min(loan.monthlyInstallment, loan.remainingBalance);
-                loan.totalRepaid += deduction;
-                loan.remainingBalance = Math.max(0, loan.remainingBalance - deduction);
-                loan.deductionsHistory.push({
-                    month: batch.month,
-                    amount: deduction,
-                    deductedAt: new Date(),
-                    payrollBatchId: batch._id,
-                });
-                if (loan.remainingBalance === 0) {
-                    loan.status = "completed";
-                }
-                await loan.save();
-            }
+        }
+        if (loanOps.length > 0) {
+            await EmployeeLoan.bulkWrite(loanOps, { ordered: false });
         }
     }
 
@@ -1770,21 +1854,36 @@ export async function emailPayslip(workspaceId, { batchId, employeeId, month }) 
 // Loans & Advances Service
 // -------------------------------------------------------------------
 
-export async function getLoans(workspaceId) {
-    const [workspace, loans] = await Promise.all([
+export async function getLoans(workspaceId, options = {}) {
+    const hasPagination = options.page !== undefined || options.limit !== undefined;
+    const page = hasPagination ? Math.max(1, Number(options.page) || 1) : 1;
+    const limit = hasPagination ? Math.min(200, Math.max(1, Number(options.limit) || 50)) : 200;
+    const skip = (page - 1) * limit;
+
+    const [workspace, loans, total] = await Promise.all([
         Workspace.findById(workspaceId).select("currency").lean(),
         EmployeeLoan.find({ workspace: workspaceId })
             .populate("employee", "firstName lastName employeeId department designation avatar salaryCurrency currency")
             .sort({ createdAt: -1 })
+            .skip(hasPagination ? skip : 0)
+            .limit(limit)
             .lean(),
+        EmployeeLoan.countDocuments({ workspace: workspaceId }),
     ]);
     const wsCurrency = (workspace?.currency || "PKR").toUpperCase();
-    return loans.map((loan) => ({
+    const mapped = loans.map((loan) => ({
         ...loan,
         currency: String(
             loan.employee?.salaryCurrency || loan.employee?.currency || loan.currency || wsCurrency
         ).toUpperCase(),
     }));
+    if (options.returnMeta) {
+        return {
+            loans: mapped,
+            pagination: { page, limit, total, totalPages: Math.max(1, Math.ceil(total / limit)) },
+        };
+    }
+    return mapped;
 }
 
 export async function createLoan(workspaceId, data) {

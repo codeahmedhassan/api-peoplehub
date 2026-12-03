@@ -1,5 +1,6 @@
 import { StructuredLog } from "../../model/observability/structuredLog.model.js";
 import { redactSensitiveData } from "./redaction.utils.js";
+import { isObservabilityDbEnabled } from "../../config/observabilityFlag.js";
 
 const LOG_LEVEL_SEVERITY = {
     DEBUG: 10,
@@ -15,7 +16,9 @@ class ProprietaryStructuredLogger {
         this.flushIntervalMs = 2500;
         this.minConsoleLevel = process.env.NODE_ENV === "production" ? "INFO" : "DEBUG";
         this.flushTimer = null;
-        this.startBufferFlusher();
+        if (isObservabilityDbEnabled()) {
+            this.startBufferFlusher();
+        }
     }
 
     startBufferFlusher() {
@@ -31,7 +34,10 @@ class ProprietaryStructuredLogger {
     }
 
     async flushBuffer() {
-        if (this.buffer.length === 0) return;
+        if (!isObservabilityDbEnabled() || this.buffer.length === 0) {
+            this.buffer.length = 0;
+            return;
+        }
         const toInsert = this.buffer.splice(0, this.buffer.length);
         try {
             await StructuredLog.insertMany(toInsert, { ordered: false });
@@ -69,7 +75,9 @@ class ProprietaryStructuredLogger {
                 stream.write(JSON.stringify(logEntry) + "\n");
             }
 
-            // 2. Buffer for asynchronous non-blocking MongoDB storage
+            // 2. Buffer for asynchronous non-blocking MongoDB storage only when DB writes are enabled
+            if (!isObservabilityDbEnabled()) return;
+
             this.buffer.push(logEntry);
             if (this.buffer.length >= this.maxBufferSize) {
                 this.flushBuffer().catch(() => {});

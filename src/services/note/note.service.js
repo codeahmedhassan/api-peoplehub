@@ -67,19 +67,29 @@ function formatNote(doc) {
     };
 }
 
-export async function listUserNotes(userId, { dashboardOnly = false } = {}) {
+export async function listUserNotes(userId, { dashboardOnly = false, page, limit } = {}) {
     const query = { user: userId, deletedAt: null };
     if (dashboardOnly) {
         query.syncToDashboard = true;
     }
 
-    const docs = await Note.find(query)
-        .sort({ pinned: -1, completed: 1, updatedAt: -1 })
-        .limit(500)
-        .lean();
+    const hasPagination = page !== undefined || limit !== undefined;
+    const p = hasPagination ? Math.max(1, Number(page) || 1) : 1;
+    const lim = hasPagination ? Math.min(200, Math.max(1, Number(limit) || 50)) : 200;
+    const skip = (p - 1) * lim;
+
+    const [docs, total] = await Promise.all([
+        Note.find(query)
+            .sort({ pinned: -1, completed: 1, updatedAt: -1 })
+            .skip(hasPagination ? skip : 0)
+            .limit(lim)
+            .lean(),
+        Note.countDocuments(query),
+    ]);
 
     return {
         notes: docs.map(formatNote),
+        pagination: { page: p, limit: lim, total, totalPages: Math.max(1, Math.ceil(total / lim)) },
     };
 }
 

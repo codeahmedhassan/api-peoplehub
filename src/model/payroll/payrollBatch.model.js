@@ -159,5 +159,7 @@ const payrollBatchSchema = new Schema(
 
 payrollBatchSchema.index({ workspace: 1, month: 1 });
 payrollBatchSchema.index({ workspace: 1, status: 1 });
+payrollBatchSchema.index({ workspace: 1, month: 1, payFrequency: 1 });
+payrollBatchSchema.index({ workspace: 1, createdAt: -1 });
 
 export const PayrollBatch = model("PayrollBatch", payrollBatchSchema);

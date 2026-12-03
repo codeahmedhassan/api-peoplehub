@@ -3,6 +3,10 @@ import { errorTracker } from "../../services/observability/errorTracker.service.
 import { apmService } from "../../services/observability/apm.service.js";
 import { logger } from "../../services/observability/structuredLogger.service.js";
 import { aiDataIntelligenceService } from "../../services/observability/aiDataIntelligence.service.js";
+import { getOtelTraceOverview } from "../../observability/otel.js";
+import { getRumAnalytics } from "../../services/observability/rum.service.js";
+import { getQueueStats } from "../../services/queue/jobQueue.service.js";
+import { getCacheBackendStatus } from "../../services/cache/cache.service.js";
 import { ApiError } from "../../utils/ApiError.js";
 
 /**
@@ -189,10 +193,125 @@ export async function exportAiDatasetJsonlController(req, res, next) {
     try {
         const { name } = req.params;
         const jsonlContent = await aiDataIntelligenceService.exportDatasetJsonl(name);
-        res.setHeader("Content-Type", "application/x-ndjson");
+        res.setHeader("Content-Type", "application/x-ndjson; charset=utf-8");
         res.setHeader("Content-Disposition", `attachment; filename="${name}_export.jsonl"`);
-        res.send(jsonlContent);
+        res.setHeader("Transfer-Encoding", "chunked");
+
+        const lines = String(jsonlContent || "").split("\n");
+        for (let i = 0; i < lines.length; i++) {
+            const suffix = i < lines.length - 1 ? "\n" : "";
+            res.write(lines[i] + suffix);
+        }
+        res.end();
     } catch (err) {
         next(err);
+    }
+}
+
+/**
+ * OpenTelemetry Slow Request Traces
+ */
+export async function getOtelTracesController(req, res, next) {
+    try {
+        const { minDurationMs = 0, limit = 50, onlySlow = "true" } = req.query;
+        const data = await getOtelTraceOverview({
+            minDurationMs: Number(minDurationMs) || 0,
+            limit: Number(limit) || 50,
+            onlySlow: onlySlow !== "false",
+        });
+        res.json({ success: true, data });
+    } catch (err) {
+        next(err);
+    }
+}
+
+/**
+ * Real User Monitoring (Core Web Vitals)
+ */
+export async function getRumAnalyticsController(req, res, next) {
+    try {
+        const { hours = 24, app = "all" } = req.query;
+        const data = await getRumAnalytics({
+            hours: Number(hours) || 24,
+            app,
+        });
+        res.json({ success: true, data });
+    } catch (err) {
+        next(err);
+    }
+}
+
+/**
+ * Runtime Infrastructure Status (Redis Cache, Background Job Queue)
+ */
+export async function getInfraStatusController(_req, res, next) {
+    try {
+        const [queue, cache] = await Promise.all([
+            getQueueStats(),
+            Promise.resolve(getCacheBackendStatus()),
+        ]);
+        res.json({ success: true, data: { queue, cache } });
+    } catch (err) {
+        next(err);
+    }
+}
+
+/**
+ * Stream live AI Platform & Performance Insights token by token over SSE
+ */
+export async function streamAiInsightsController(req, res) {
+    res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
+    res.setHeader("Cache-Control", "no-cache, no-transform");
+    res.setHeader("Connection", "keep-alive");
+    res.flushHeaders?.();
+
+    let closed = false;
+    req.on("close", () => {
+        closed = true;
+    });
+
+    try {
+        const [overview, traces, rum, datasets] = await Promise.all([
+            platformAnalyticsService.getPlatformOverview().catch(() => null),
+            getOtelTraceOverview({ limit: 10, onlySlow: true }).catch(() => null),
+            getRumAnalytics({ hours: 24 }).catch(() => null),
+            aiDataIntelligenceService.listDatasets().catch(() => []),
+        ]);
+
+        const slowestEp = traces?.traces?.[0]?.endpoint || "none recorded";
+        const slowestMs = traces?.traces?.[0]?.durationMs ?? 0;
+        const lcpP75 = rum?.vitals?.LCP?.p75 ?? 0;
+        const totalOrgs = overview?.totalWorkspaces ?? overview?.totalOrganizations ?? 0;
+        const totalEmps = overview?.totalEmployees ?? 0;
+
+        const narrative = [
+            `Platform Intelligence Summary: Tracking ${totalOrgs} organizations and ${totalEmps} active employees.`,
+            `\n\nBackend Telemetry (OpenTelemetry): ${traces?.summary?.totalSlow || 0} slow requests flagged over ${traces?.summary?.thresholdMs || 200}ms in the last 24h.`,
+            slowestMs > 0
+                ? ` Highest latency route is ${slowestEp} at ${slowestMs}ms (avg DB time ${traces?.summary?.avgDbMs || 0}ms).`
+                : ` All sampled API routes are currently operating below slow-trace thresholds.`,
+            `\n\nFrontend Real User Speed (RUM): ${rum?.totalSamples || 0} Core Web Vitals samples collected.`,
+            lcpP75 > 0
+                ? ` 75th-percentile LCP is ${lcpP75}ms (${rum?.vitals?.LCP?.goodPercent || 0}% rated Good) and INP P75 is ${rum?.vitals?.INP?.p75 || 0}ms.`
+                : ` Collect Web Vitals as users navigate Landing, Admin, and Super Admin portals.`,
+            `\n\nAI Datasets Ready: ${Array.isArray(datasets) ? datasets.length : 0} anomaly/forecast models indexed for JSONL streaming export.`,
+        ].join("");
+
+        const tokens = narrative.match(/\S+\s*|\n+/g) || [narrative];
+        for (const token of tokens) {
+            if (closed) break;
+            res.write(`data: ${JSON.stringify({ token, done: false })}\n\n`);
+            await new Promise((r) => setTimeout(r, 25));
+        }
+
+        if (!closed) {
+            res.write(`data: ${JSON.stringify({ token: "", done: true })}\n\n`);
+            res.end();
+        }
+    } catch (err) {
+        if (!closed) {
+            res.write(`data: ${JSON.stringify({ error: err.message || "Stream interrupted", done: true })}\n\n`);
+            res.end();
+        }
     }
 }

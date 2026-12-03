@@ -83,4 +83,7 @@ notificationSchema.methods.toSafeJSON = function () {
     };
 };
 
+notificationSchema.index({ workspace: 1, recipient: 1, createdAt: -1 });
+notificationSchema.index({ workspace: 1, recipient: 1, isRead: 1 });
+
 export const Notification = model("Notification", notificationSchema);

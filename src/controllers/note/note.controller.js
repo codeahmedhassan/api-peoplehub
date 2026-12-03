@@ -10,7 +10,11 @@ import {
 
 export const listNotesController = asyncHandler(async (req, res) => {
     const dashboardOnly = req.query.dashboardOnly === "1" || req.query.dashboardOnly === "true";
-    const data = await listUserNotes(req.userId, { dashboardOnly });
+    const data = await listUserNotes(req.userId, {
+        dashboardOnly,
+        page: req.query.page,
+        limit: req.query.limit,
+    });
     return res.status(200).json(new ApiResponse(200, data, "Notes loaded"));
 });
 

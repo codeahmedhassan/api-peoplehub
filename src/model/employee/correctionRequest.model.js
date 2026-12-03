@@ -100,6 +100,10 @@ const employeeCorrectionRequestSchema = new Schema(
     { timestamps: true }
 );
 
+employeeCorrectionRequestSchema.index({ workspace: 1, status: 1, createdAt: -1 });
+employeeCorrectionRequestSchema.index({ workspace: 1, employee: 1, createdAt: -1 });
+employeeCorrectionRequestSchema.index({ workspace: 1, requestedBy: 1, createdAt: -1 });
+
 export const EmployeeCorrectionRequest =
     mongoose.models.EmployeeCorrectionRequest ||
     model("EmployeeCorrectionRequest", employeeCorrectionRequestSchema);

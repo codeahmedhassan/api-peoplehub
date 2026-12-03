@@ -3,6 +3,7 @@ import { AnalyticsEvent } from "../../model/observability/analyticsEvent.model.j
 import { AnalyticsOutbox } from "../../model/observability/analyticsOutbox.model.js";
 import { redactSensitiveData } from "./redaction.utils.js";
 import { logger } from "./structuredLogger.service.js";
+import { isObservabilityDbEnabled } from "../../config/observabilityFlag.js";
 
 const VALID_MODULES = new Set([
     "auth",
@@ -29,8 +30,10 @@ class ProprietaryEventEngine {
         this.maxBufferSize = 50;
         this.flushIntervalMs = 3000;
         this.flushTimer = null;
-        this.startFlusher();
-        this.startOutboxWorker();
+        if (isObservabilityDbEnabled()) {
+            this.startFlusher();
+            this.startOutboxWorker();
+        }
     }
 
     startFlusher() {
@@ -45,7 +48,10 @@ class ProprietaryEventEngine {
     }
 
     async flushBuffer() {
-        if (this.eventBuffer.length === 0) return;
+        if (!isObservabilityDbEnabled() || this.eventBuffer.length === 0) {
+            this.eventBuffer.length = 0;
+            return;
+        }
         const eventsToInsert = this.eventBuffer.splice(0, this.eventBuffer.length);
         try {
             const operations = eventsToInsert.map((evt) => ({
@@ -117,6 +123,7 @@ class ProprietaryEventEngine {
         isCritical = false,
     }) {
         try {
+            if (!isObservabilityDbEnabled()) return null;
             if (!eventName || !organizationId) return null;
 
             const safeModule = VALID_MODULES.has(String(module).toLowerCase())

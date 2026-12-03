@@ -106,4 +106,8 @@ const feedbackSchema = new mongoose.Schema(
     }
 );
 
+feedbackSchema.index({ type: 1, status: 1, createdAt: -1 });
+feedbackSchema.index({ user: 1, createdAt: -1 });
+feedbackSchema.index({ createdAt: -1 });
+
 export const Feedback = mongoose.models.Feedback || mongoose.model("Feedback", feedbackSchema);

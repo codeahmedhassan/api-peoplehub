@@ -115,9 +115,9 @@ export const updateWorkspacePlanController = asyncHandler(async (req, res) => {
 });
 
 export const getAuditLogsController = asyncHandler(async (req, res) => {
-    const { limit } = req.query;
-    const logs = await getSuperAdminAuditLogs({ limit: Number(limit) || 100 });
-    return res.status(200).json(new ApiResponse(200, { logs }, "Audit logs retrieved"));
+    const { page, limit } = req.query;
+    const result = await getSuperAdminAuditLogs({ page, limit: Number(limit) || 100 });
+    return res.status(200).json(new ApiResponse(200, result, "Audit logs retrieved"));
 });
 
 export const sendPaymentFollowUpController = asyncHandler(async (req, res) => {

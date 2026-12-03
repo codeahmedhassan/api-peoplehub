@@ -235,5 +235,7 @@ const leaveRequestSchema = new Schema(
 
 leaveRequestSchema.index({ workspace: 1, status: 1 });
 leaveRequestSchema.index({ workspace: 1, employee: 1, startDate: 1 });
+leaveRequestSchema.index({ workspace: 1, createdAt: -1 });
+leaveRequestSchema.index({ workspace: 1, status: 1, startDate: 1, endDate: 1 });
 
 export const LeaveRequest = model("LeaveRequest", leaveRequestSchema);

@@ -13,10 +13,19 @@ import { notFound, errorHandler } from "./middleware/error/error.middleware.js";
 import { startAttendanceRollupJob } from "./jobs/attendance-rollup.job.js";
 import { requestTraceMiddleware } from "./middleware/observability/requestTrace.middleware.js";
 import { jsonCompressionMiddleware } from "./middleware/performance/compression.middleware.js";
-import { syncAllWorkspacesStorage } from "./services/workspace/plan.service.js";
+import { initOpenTelemetry } from "./observability/otel.js";
+import {
+    startBackgroundQueueWorker,
+    stopBackgroundQueueWorker,
+    enqueueJob,
+} from "./services/queue/jobQueue.service.js";
+import { closeCache } from "./services/cache/cache.service.js";
 import { initRtcSignalingServer } from "./services/realtime/rtcSignaling.service.js";
 import { globalApiLimiter } from "./middleware/rateLimit/rateLimit.middleware.js";
 import { sanitizeObjectInPlace } from "./utils/security.js";
+
+// Initialize OpenTelemetry tracing before HTTP handlers attach
+initOpenTelemetry();
 
 // Note: Express input sanitization (sanitizeObjectInPlace) already strips incoming `$` operators
 // from req.body/query/params at the HTTP boundary without breaking trusted server `$in`/`$ne`/`$gte` queries.
@@ -130,9 +139,10 @@ app.use(errorHandler);
 
 (async () => {
     await connectDB();
-    await verifyMailer();
+    verifyMailer().catch(() => {});
+    startBackgroundQueueWorker();
     startAttendanceRollupJob();
-    syncAllWorkspacesStorage().catch((err) => console.error("Initial storage sync warning:", err));
+    enqueueJob("storage_sync").catch(() => {});
     const server = app.listen(env.port, () => {
         console.log(`API running at port ${env.port} (${env.nodeEnv})`);
     });
@@ -140,8 +150,10 @@ app.use(errorHandler);
 
     const shutdown = async (signal) => {
         console.log(`[shutdown] Received ${signal}. Closing HTTP server and DB connection...`);
+        stopBackgroundQueueWorker();
         server.close(async () => {
             try {
+                await closeCache();
                 await mongoose.connection.close(false);
             } catch {
                 // ignore

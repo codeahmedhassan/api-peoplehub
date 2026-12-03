@@ -24,4 +24,7 @@ deviceSchema.statics.generateApiKey = function () {
     return { rawKey, hash, prefix };
 };
 
+deviceSchema.index({ apiKeyHash: 1, status: 1 });
+deviceSchema.index({ workspace: 1, status: 1 });
+
 export const Device = model("Device", deviceSchema);

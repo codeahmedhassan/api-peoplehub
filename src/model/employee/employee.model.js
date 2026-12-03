@@ -450,4 +450,9 @@ employeeSchema.methods.toSafeJSON = function () {
     };
 };
 
+employeeSchema.index({ workspace: 1, isDeleted: 1, employmentStatus: 1 });
+employeeSchema.index({ workspace: 1, reportingManager: 1 });
+employeeSchema.index({ workspace: 1, department: 1 });
+employeeSchema.index({ workspace: 1, branch: 1 });
+
 export const Employee = model("Employee", employeeSchema);

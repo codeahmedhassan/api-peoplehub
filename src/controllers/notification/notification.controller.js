@@ -8,7 +8,10 @@ import {
 } from "../../services/notification/notification.service.js";
 
 export const getMyNotificationsController = asyncHandler(async (req, res) => {
-    const result = await getUserNotifications(req.userId);
+    const result = await getUserNotifications(req.userId, {
+        page: req.query.page,
+        limit: req.query.limit,
+    });
     return res
         .status(200)
         .json(new ApiResponse(200, result, "Notifications loaded"));

@@ -2,6 +2,7 @@ import os from "os";
 import mongoose from "mongoose";
 import { ApmMetric } from "../../model/observability/apmMetric.model.js";
 import { ApmSnapshot } from "../../model/observability/apmSnapshot.model.js";
+import { isObservabilityDbEnabled } from "../../config/observabilityFlag.js";
 
 class ProprietaryApmService {
     constructor() {
@@ -15,7 +16,9 @@ class ProprietaryApmService {
         this.metricBatchBuffer = [];
         this.snapshotTimer = null;
 
-        this.startPeriodicSnapshot();
+        if (isObservabilityDbEnabled()) {
+            this.startPeriodicSnapshot();
+        }
     }
 
     startPeriodicSnapshot() {
@@ -53,7 +56,9 @@ class ProprietaryApmService {
             existing.totalDuration += durationMs;
             this.endpointStats.set(key, existing);
 
-            // 3. Batch metrics (sample non-slow successful requests, always record slow or error requests)
+            // 3. Batch metrics only when DB persistence is enabled
+            if (!isObservabilityDbEnabled()) return;
+
             const shouldPersist = isError || durationMs > 300 || Math.random() < 0.2;
             if (shouldPersist) {
                 this.metricBatchBuffer.push({
@@ -78,7 +83,10 @@ class ProprietaryApmService {
     }
 
     async flushMetricBuffer() {
-        if (this.metricBatchBuffer.length === 0) return;
+        if (!isObservabilityDbEnabled() || this.metricBatchBuffer.length === 0) {
+            this.metricBatchBuffer.length = 0;
+            return;
+        }
         const batch = this.metricBatchBuffer.splice(0, this.metricBatchBuffer.length);
         try {
             await ApmMetric.insertMany(batch, { ordered: false });
@@ -149,6 +157,7 @@ class ProprietaryApmService {
      * Record 60-second rollup snapshot.
      */
     async recordPeriodicSnapshot() {
+        if (!isObservabilityDbEnabled()) return;
         try {
             const memory = process.memoryUsage();
             const totalSysMem = os.totalmem();

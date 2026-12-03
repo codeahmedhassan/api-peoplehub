@@ -1668,7 +1668,7 @@ export async function getOperationalReviewers(workspace, { excludeUserId = null,
     return Array.from(uniqueMap.values());
 }
 
-export async function listEmployees(userId) {
+export async function listEmployees(userId, options = {}) {
     const workspace = await getWorkspaceOrThrow(userId);
     const { caller, callerEmployee, isCEO, isHR, isManager } = await getCallerRoleContext(userId, workspace);
 
@@ -1689,10 +1689,24 @@ export async function listEmployees(userId) {
         }
     }
 
-    const employees = await Employee.find(filter)
+    const hasExplicitPagination = options.page !== undefined || options.limit !== undefined;
+    const page = hasExplicitPagination ? Math.max(1, Number(options.page) || 1) : 1;
+    const limit = hasExplicitPagination ? Math.min(500, Math.max(1, Number(options.limit) || 50)) : 500;
+    const skip = (page - 1) * limit;
+
+    let query = Employee.find(filter)
         .select("-confidentialNotes -salaryHistory -disciplinaryRecords -vettingChecks -bankAccountNumber -taxIdentifier")
-        .sort({ firstName: 1, lastName: 1 })
-        .lean();
+        .sort({ firstName: 1, lastName: 1 });
+    if (hasExplicitPagination) {
+        query = query.skip(skip).limit(limit);
+    } else {
+        query = query.limit(limit);
+    }
+
+    const [employees, total] = await Promise.all([
+        query.lean(),
+        Employee.countDocuments(filter),
+    ]);
 
     const { calculateEmployeePayroll, getComponents } = await import("../payroll/payroll.service.js");
     let activeComps = [];
@@ -1739,6 +1753,18 @@ export async function listEmployees(userId) {
             if (!a.isNewForManager && b.isNewForManager) return 1;
             return 0;
         });
+    }
+
+    if (options.returnMeta) {
+        return {
+            employees: mapped,
+            pagination: {
+                page,
+                limit,
+                total,
+                totalPages: Math.max(1, Math.ceil(total / limit)),
+            },
+        };
     }
 
     return mapped;
@@ -2079,31 +2105,28 @@ export async function updateEmployee(userId, idOrEmployeeId, patch) {
         };
     }
 
-    // ----- 1) Remove documents (S3 + array) -----
+    // ----- 1) Remove documents (queue S3 deletions in background + detach from employee immediately) -----
     let removedDocumentCount = 0;
     let removedDocumentBytes = 0;
     if (Array.isArray(patch.removedDocumentIds) && patch.removedDocumentIds.length > 0) {
-        const { deleteEncryptedBlob } = await import("../storage/s3.service.js");
         const idsToRemove = new Set(patch.removedDocumentIds);
+        const keysToDelete = [];
 
         const toKeep = [];
         for (const doc of employee.documents) {
             if (idsToRemove.has(doc.fileId)) {
-                try {
-                    await deleteEncryptedBlob(doc.s3Key);
-                    removedDocumentBytes += Number(doc.fileSize) || 0;
-                } catch (err) {
-                    console.error(
-                        `[updateEmployee] failed to delete s3 ${doc.s3Key}:`,
-                        err.message
-                    );
-                }
+                if (doc.s3Key) keysToDelete.push(doc.s3Key);
+                removedDocumentBytes += Number(doc.fileSize) || 0;
                 removedDocumentCount += 1;
             } else {
                 toKeep.push(doc);
             }
         }
         employee.documents = toKeep;
+        if (keysToDelete.length > 0) {
+            const { enqueueJob } = await import("../queue/jobQueue.service.js");
+            enqueueJob("delete_s3_keys", { keys: keysToDelete }).catch(() => {});
+        }
         if (removedDocumentBytes > 0) {
             await decrementWorkspaceS3Storage(employee.workspace, removedDocumentBytes).catch(() => {});
         }

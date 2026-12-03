@@ -59,10 +59,25 @@ export async function createFeedback(userId, data, req = null) {
     return feedback;
 }
 
-export async function getMyFeedbacks(userId) {
-    const feedbacks = await Feedback.find({ user: userId })
-        .sort({ createdAt: -1 })
-        .lean();
+export async function getMyFeedbacks(userId, options = {}) {
+    const page = Math.max(1, Number(options.page) || 1);
+    const limit = Math.min(100, Math.max(1, Number(options.limit) || 50));
+    const skip = (page - 1) * limit;
+
+    const [feedbacks, total] = await Promise.all([
+        Feedback.find({ user: userId })
+            .sort({ createdAt: -1 })
+            .skip(skip)
+            .limit(limit)
+            .lean(),
+        Feedback.countDocuments({ user: userId }),
+    ]);
+    if (options.returnMeta) {
+        return {
+            feedbacks,
+            pagination: { page, limit, total, totalPages: Math.max(1, Math.ceil(total / limit)) },
+        };
+    }
     return feedbacks;
 }
 

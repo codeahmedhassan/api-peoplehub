@@ -100,10 +100,14 @@ export const createEmployeeController = asyncHandler(async (req, res) => {
 });
 
 export const listEmployeesController = asyncHandler(async (req, res) => {
-    const employees = await listEmployees(req.userId);
+    const result = await listEmployees(req.userId, {
+        page: req.query.page,
+        limit: req.query.limit,
+        returnMeta: true,
+    });
     return res
         .status(200)
-        .json(new ApiResponse(200, { employees }, "Employees loaded"));
+        .json(new ApiResponse(200, result, "Employees loaded"));
 });
 
 export const deleteEmployeeController = asyncHandler(async (req, res) => {
@@ -303,15 +307,22 @@ export const requestAttendanceUpdateController = asyncHandler(async (req, res) =
 
 export const getEmployeeActivityController = asyncHandler(async (req, res) => {
     const { id } = req.params;
+    const page = Math.max(1, Number(req.query.page) || 1);
+    const limit = Math.min(100, Math.max(1, Number(req.query.limit) || 50));
+    const skip = (page - 1) * limit;
 
     // Use the existing service to resolve the employee ID (handles Mongo ID or EMP-00125)
     const employee = await getEmployeeById(req.userId, id);
 
-    const activities = await EmployeeActivity.find({ employee: employee._id })
-        .populate("actor", "fullName")
-        .sort({ createdAt: -1 })
-        .limit(50) // Limit to last 50 events
-        .lean();
+    const [activities, total] = await Promise.all([
+        EmployeeActivity.find({ employee: employee._id })
+            .populate("actor", "fullName")
+            .sort({ createdAt: -1 })
+            .skip(skip)
+            .limit(limit)
+            .lean(),
+        EmployeeActivity.countDocuments({ employee: employee._id }),
+    ]);
 
     const result = activities.map((a) => {
         let atStr = null;

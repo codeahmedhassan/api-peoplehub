@@ -84,5 +84,7 @@ const employeeLoanSchema = new Schema(
 
 employeeLoanSchema.index({ workspace: 1, employee: 1 });
 employeeLoanSchema.index({ workspace: 1, status: 1 });
+employeeLoanSchema.index({ workspace: 1, employee: 1, status: 1 });
+employeeLoanSchema.index({ workspace: 1, createdAt: -1 });
 
 export const EmployeeLoan = model("EmployeeLoan", employeeLoanSchema);

@@ -15,9 +15,13 @@ export const createFeedbackController = asyncHandler(async (req, res) => {
 });
 
 export const getMyFeedbacksController = asyncHandler(async (req, res) => {
-    const feedbacks = await getMyFeedbacks(req.userId);
+    const result = await getMyFeedbacks(req.userId, {
+        page: req.query.page,
+        limit: req.query.limit,
+        returnMeta: true,
+    });
     return res.status(200).json(
-        new ApiResponse(200, { feedbacks }, "User feedback list retrieved successfully")
+        new ApiResponse(200, result, "User feedback list retrieved successfully")
     );
 });
 

@@ -2,6 +2,7 @@ import crypto from "crypto";
 import { SystemError } from "../../model/observability/systemError.model.js";
 import { redactSensitiveData } from "./redaction.utils.js";
 import { logger } from "./structuredLogger.service.js";
+import { isObservabilityDbEnabled } from "../../config/observabilityFlag.js";
 
 class ProprietaryErrorTracker {
     /**
@@ -77,6 +78,9 @@ class ProprietaryErrorTracker {
      */
     async trackError(err, req = null, customMetadata = {}) {
         try {
+            if (!isObservabilityDbEnabled()) {
+                return null;
+            }
             const endpoint = req?.originalUrl?.split("?")[0] || customMetadata.endpoint || "background_job";
             const method = req?.method || customMetadata.method || "SYS";
             const statusCode = err.statusCode || (err.status && typeof err.status === "number" ? err.status : 500);

@@ -75,8 +75,12 @@ export const resetComponentsController = asyncHandler(async (req, res) => {
 
 export const getBatchesController = asyncHandler(async (req, res) => {
     const workspace = await getWorkspaceOrThrow(req.userId);
-    const batches = await getBatches(workspace._id);
-    return res.status(200).json(new ApiResponse(200, { batches }, "Payroll batches retrieved"));
+    const result = await getBatches(workspace._id, {
+        page: req.query.page,
+        limit: req.query.limit,
+        returnMeta: true,
+    });
+    return res.status(200).json(new ApiResponse(200, result, "Payroll batches retrieved"));
 });
 
 export const getBatchByIdController = asyncHandler(async (req, res) => {
@@ -194,8 +198,12 @@ export const emailPayslipController = asyncHandler(async (req, res) => {
 
 export const getLoansController = asyncHandler(async (req, res) => {
     const workspace = await getWorkspaceOrThrow(req.userId);
-    const loans = await getLoans(workspace._id);
-    return res.status(200).json(new ApiResponse(200, { loans }, "Employee loans retrieved"));
+    const result = await getLoans(workspace._id, {
+        page: req.query.page,
+        limit: req.query.limit,
+        returnMeta: true,
+    });
+    return res.status(200).json(new ApiResponse(200, result, "Employee loans retrieved"));
 });
 
 export const createLoanController = asyncHandler(async (req, res) => {

@@ -630,9 +630,16 @@ export async function getAllManagersForWorkspace(workspace) {
         register(emp.linkedUser, email, empName);
     }
 
-    for (const mgr of managerMap.values()) {
-        if (mgr.userId) {
-            const u = await User.findById(mgr.userId).select("email fullName notificationPreferences").lean();
+    const managerUserIds = Array.from(managerMap.values())
+        .map((m) => m.userId)
+        .filter(Boolean);
+    if (managerUserIds.length > 0) {
+        const users = await User.find({ _id: { $in: managerUserIds } })
+            .select("email fullName notificationPreferences")
+            .lean();
+        const userById = new Map(users.map((u) => [u._id.toString(), u]));
+        for (const mgr of managerMap.values()) {
+            const u = mgr.userId ? userById.get(mgr.userId.toString()) : null;
             if (u) {
                 if (!mgr.email) mgr.email = u.email;
                 if (!mgr.name || mgr.name === "Manager") mgr.name = u.fullName;

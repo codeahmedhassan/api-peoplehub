@@ -969,22 +969,38 @@ export async function restoreWorkspaceAccess({ workspaceId, markPaid = true, not
     };
 }
 
-export async function getSuperAdminAuditLogs({ limit = 100 }) {
-    const logs = await SuperAdminAuditLog.find()
-        .populate("superAdmin", "fullName email role")
-        .sort({ timestamp: -1 })
-        .limit(limit)
-        .lean();
+export async function getSuperAdminAuditLogs({ page = 1, limit = 100 } = {}) {
+    const safePage = Math.max(1, Number(page) || 1);
+    const safeLimit = Math.min(200, Math.max(1, Number(limit) || 100));
+    const skip = (safePage - 1) * safeLimit;
 
-    return logs.map((log) => ({
-        id: log._id,
-        action: log.action,
-        status: log.status,
-        superAdmin: log.superAdmin ? { fullName: log.superAdmin.fullName, email: log.superAdmin.email } : null,
-        superAdminEmail: log.superAdminEmail,
-        ipAddress: log.ipAddress,
-        userAgent: log.userAgent,
-        details: log.details,
-        timestamp: log.timestamp,
-    }));
+    const [logs, total] = await Promise.all([
+        SuperAdminAuditLog.find()
+            .populate("superAdmin", "fullName email role")
+            .sort({ timestamp: -1 })
+            .skip(skip)
+            .limit(safeLimit)
+            .lean(),
+        SuperAdminAuditLog.countDocuments(),
+    ]);
+
+    return {
+        logs: logs.map((log) => ({
+            id: log._id,
+            action: log.action,
+            status: log.status,
+            superAdmin: log.superAdmin ? { fullName: log.superAdmin.fullName, email: log.superAdmin.email } : null,
+            superAdminEmail: log.superAdminEmail,
+            ipAddress: log.ipAddress,
+            userAgent: log.userAgent,
+            details: log.details,
+            timestamp: log.timestamp,
+        })),
+        pagination: {
+            page: safePage,
+            limit: safeLimit,
+            total,
+            totalPages: Math.max(1, Math.ceil(total / safeLimit)),
+        },
+    };
 }

@@ -42,7 +42,7 @@ export async function verifyMailer() {
     }
 }
 
-export async function sendMail({ to, subject, html, text, replyTo }) {
+export async function sendMailDirect({ to, subject, html, text, replyTo }) {
     const mailer = getMailer();
     const info = await mailer.sendMail({
         from: env.smtp.from,
@@ -57,4 +57,12 @@ export async function sendMail({ to, subject, html, text, replyTo }) {
     if (preview) console.log("📬 Email preview:", preview);
 
     return info;
+}
+
+/**
+ * Non-blocking mail dispatch via background job queue so HTTP handlers don't stall on SMTP.
+ */
+export async function sendMail({ to, subject, html, text, replyTo }) {
+    const { enqueueJob } = await import("../services/queue/jobQueue.service.js");
+    return enqueueJob("send_mail", { to, subject, html, text, replyTo });
 }

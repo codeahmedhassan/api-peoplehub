@@ -3,23 +3,16 @@ import { Employee } from "../../model/employee/employee.model.js";
 import { AttendanceRecord } from "../../model/attendance/attendance.model.js";
 import { LeaveRequest } from "../../model/leave/leave.model.js";
 import { PayrollBatch } from "../../model/payroll/payrollBatch.model.js";
+import { cacheGet, cacheSet } from "../cache/cache.service.js";
 
-// In-memory cache with 60-second TTL for heavy BI aggregations
-const biCache = new Map();
 const CACHE_TTL_MS = 60000;
 
-function getCached(key) {
-    const item = biCache.get(key);
-    if (!item) return null;
-    if (Date.now() > item.expiresAt) {
-        biCache.delete(key);
-        return null;
-    }
-    return item.data;
+async function getCached(key) {
+    return (await cacheGet(key)) ?? null;
 }
 
-function setCached(key, data) {
-    biCache.set(key, { data, expiresAt: Date.now() + CACHE_TTL_MS });
+async function setCached(key, data) {
+    await cacheSet(key, data, CACHE_TTL_MS);
 }
 
 class ProprietaryBiAnalyticsService {
@@ -29,7 +22,7 @@ class ProprietaryBiAnalyticsService {
      */
     async getWorkforceBI(workspaceId) {
         const cacheKey = `bi:workforce:${workspaceId}`;
-        const cached = getCached(cacheKey);
+        const cached = await getCached(cacheKey);
         if (cached) return cached;
 
         const orgObjId = new mongoose.Types.ObjectId(workspaceId);

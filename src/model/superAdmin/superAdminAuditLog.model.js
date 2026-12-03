@@ -42,10 +42,13 @@ const superAdminAuditLogSchema = new Schema(
         timestamp: {
             type: Date,
             default: Date.now,
-            index: true,
         },
     },
     { timestamps: true }
 );
+
+superAdminAuditLogSchema.index({ action: 1, timestamp: -1 });
+superAdminAuditLogSchema.index({ status: 1, timestamp: -1 });
+superAdminAuditLogSchema.index({ timestamp: -1 });
 
 export const SuperAdminAuditLog = model("SuperAdminAuditLog", superAdminAuditLogSchema);
