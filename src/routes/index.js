@@ -1,4 +1,5 @@
 import { Router } from "express";
+import mongoose from "mongoose";
 import authRoutes from "./auth/auth.routes.js";
 import workspaceRoutes from "./workspace/workspace.routes.js";
 import employeeRoutes from "./employee/employee.routes.js";
@@ -20,8 +21,23 @@ import publicRoutes from "./public/public.routes.js";
 
 const router = Router();
 
-router.get("/health", (_req, res) => {
-    res.json({ success: true, message: "API is healthy" });
+router.get("/health", async (req, res) => {
+    const payload = { success: true, message: "API is healthy" };
+    if (req.query?.db === "1") {
+        const t0 = performance.now();
+        try {
+            if (mongoose.connection?.readyState === 1 && mongoose.connection?.db) {
+                await mongoose.connection.db.admin().ping();
+                payload.dbPingMs = Math.round((performance.now() - t0) * 100) / 100;
+            } else {
+                payload.dbPingMs = null;
+                payload.dbReadyState = mongoose.connection?.readyState ?? 0;
+            }
+        } catch (err) {
+            payload.dbError = err.message;
+        }
+    }
+    res.json(payload);
 });
 
 router.use("/auth", authRoutes);

@@ -108,7 +108,7 @@ import { getOrLoadTtl } from "../../utils/ttlCache.js";
 export async function assertUserWorkspaceNotRevoked(userOrId) {
     const userId = typeof userOrId === "string" ? userOrId : userOrId?._id;
     if (!userId) return;
-    const wsState = await getOrLoadTtl(`revoked:${userId.toString()}`, 8000, async () => {
+    const wsState = await getOrLoadTtl(`revoked:${userId.toString()}`, 30000, async () => {
         const { getWorkspaceForUser } = await import("../workspace/workspace.service.js");
         const ws = await getWorkspaceForUser(userId);
         return ws

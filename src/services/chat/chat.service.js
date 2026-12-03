@@ -1133,21 +1133,9 @@ export async function getTotalUnreadCount(userId) {
     const conversations = await Conversation.find({
         workspace: workspace._id,
         participants: userId,
-    }).lean();
-
-    const convIds = conversations.map((c) => c._id);
-    if (convIds.length > 0) {
-        await ChatMessage.updateMany(
-            {
-                conversation: { $in: convIds },
-                sender: { $ne: userId },
-                "deliveredTo.user": { $ne: userId },
-            },
-            {
-                $push: { deliveredTo: { user: userId, deliveredAt: new Date() } },
-            }
-        );
-    }
+    })
+        .select("_id unreadCounts")
+        .lean();
 
     let total = 0;
     const userIdStr = userId.toString();
@@ -1158,6 +1146,20 @@ export async function getTotalUnreadCount(userId) {
             ? unreadMap.get(userIdStr) || 0
             : unreadMap[userIdStr] || 0;
         total += Number(count) || 0;
+    }
+
+    if (total > 0) {
+        const convIds = conversations.map((c) => c._id);
+        await ChatMessage.updateMany(
+            {
+                conversation: { $in: convIds },
+                sender: { $ne: userId },
+                "deliveredTo.user": { $ne: userId },
+            },
+            {
+                $push: { deliveredTo: { user: userId, deliveredAt: new Date() } },
+            }
+        );
     }
 
     return { unreadCount: total };

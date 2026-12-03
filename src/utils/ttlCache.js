@@ -1,6 +1,7 @@
 // Lightweight bounded in-memory TTL cache for hot read-only lookups
 
 const cacheStore = new Map();
+const inFlightLoads = new Map();
 const MAX_CACHE_ENTRIES = 2000;
 
 export function getTtlValue(key) {
@@ -24,9 +25,23 @@ export function setTtlValue(key, value, ttlMs = 5000) {
 export async function getOrLoadTtl(key, ttlMs, loader) {
     const existing = getTtlValue(key);
     if (existing !== undefined) return existing;
-    const val = await loader();
-    setTtlValue(key, val, ttlMs);
-    return val;
+
+    if (inFlightLoads.has(key)) {
+        return inFlightLoads.get(key);
+    }
+
+    const loadPromise = Promise.resolve()
+        .then(loader)
+        .then((val) => {
+            setTtlValue(key, val, ttlMs);
+            return val;
+        })
+        .finally(() => {
+            inFlightLoads.delete(key);
+        });
+
+    inFlightLoads.set(key, loadPromise);
+    return loadPromise;
 }
 
 export function clearTtlByPrefixes(prefixes = []) {
