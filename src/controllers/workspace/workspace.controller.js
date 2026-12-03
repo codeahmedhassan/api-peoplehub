@@ -36,8 +36,9 @@ export const setupWorkspaceController = asyncHandler(async (req, res) => {
 });
 
 export const getMyWorkspaceController = asyncHandler(async (req, res) => {
+    const includeLogo = req.query?.includeLogo === "1" || req.query?.includeLogo === "true";
     const { cacheGetOrLoad } = await import("../../services/cache/cache.service.js");
-    const payload = await cacheGetOrLoad(`ws_me:${req.userId}`, 6000, async () => {
+    const payload = await cacheGetOrLoad(`ws_me:${req.userId}:${includeLogo ? "logo" : "base"}`, 6000, async () => {
         const [workspace, user] = await Promise.all([
             getWorkspaceForUser(req.userId),
             User.findById(req.userId).select("-activeSessions -notificationPreferences -legalAcceptance").lean(),
@@ -53,9 +54,11 @@ export const getMyWorkspaceController = asyncHandler(async (req, res) => {
         let hasHR = false;
         let canManageAsCEO = false;
         let linkedEmployee = null;
+        let logoDoc = null;
         if (workspace) {
             const { Employee } = await import("../../model/employee/employee.model.js");
-            const [hrDetected, emp] = await Promise.all([
+            const { Workspace } = await import("../../model/workspace/workspace.model.js");
+            const [hrDetected, emp, loadedLogo] = await Promise.all([
                 cacheGetOrLoad(`hasHR:${workspace._id}`, 30000, () => checkWorkspaceHasHR(workspace._id, workspace.owner)),
                 user
                     ? Employee.findOne({
@@ -67,9 +70,15 @@ export const getMyWorkspaceController = asyncHandler(async (req, res) => {
                           ],
                       }).select("designation department systemRole permissions").lean()
                     : Promise.resolve(null),
+                includeLogo
+                    ? cacheGetOrLoad(`ws_logo:${workspace._id}`, 60000, () =>
+                          Workspace.findById(workspace._id).select("logo").lean()
+                      )
+                    : Promise.resolve(null),
             ]);
             hasHR = hrDetected;
             linkedEmployee = emp;
+            logoDoc = loadedLogo;
             canManageAsCEO = isCallerCeo && (!hasHR || (workspace.ceoFullControlWithHr !== undefined ? Boolean(workspace.ceoFullControlWithHr) : true));
         }
 
@@ -81,8 +90,13 @@ export const getMyWorkspaceController = asyncHandler(async (req, res) => {
             /hr|human resource/i.test(linkedEmployee?.department || "")
         );
 
+        const workspaceJson = workspace ? workspace.toSafeJSON() : null;
+        if (workspaceJson && includeLogo) {
+            workspaceJson.logo = logoDoc?.logo || "";
+        }
+
         return {
-            workspace: workspace ? workspace.toSafeJSON() : null,
+            workspace: workspaceJson,
             isOwner,
             isFounder: isCallerCeo,
             isCEO: isCallerCeo,

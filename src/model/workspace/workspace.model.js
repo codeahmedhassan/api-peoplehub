@@ -201,6 +201,7 @@ const workspaceSchema = new Schema(
         logo: {
             type: String,
             default: "",
+            select: false,
         },
 
         taxId: {
@@ -438,7 +439,7 @@ workspaceSchema.methods.toSafeJSON = function () {
         currencies: this.currencies && this.currencies.length > 0
             ? this.currencies
             : ["USD", "EUR", "GBP", "PKR", "INR", "AED", "CAD", "AUD"],
-        logo: this.logo || "",
+        ...(this.logo !== undefined ? { logo: this.logo || "" } : {}),
         taxId: this.taxId || "",
         employmentStatuses: this.employmentStatuses && this.employmentStatuses.length > 0
             ? this.employmentStatuses
