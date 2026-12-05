@@ -18,6 +18,7 @@ import noteRoutes from "./note/note.routes.js";
 import analyticsRoutes from "./analytics/analytics.routes.js";
 import workspaceAnalyticsRoutes from "./workspace/workspaceAnalytics.routes.js";
 import publicRoutes from "./public/public.routes.js";
+import onboardingRoutes from "./onboarding/onboarding.routes.js";
 
 const router = Router();
 
@@ -58,5 +59,6 @@ router.use("/notes", noteRoutes);
 router.use("/analytics", analyticsRoutes);
 router.use("/workspace/analytics", workspaceAnalyticsRoutes);
 router.use("/public", publicRoutes);
+router.use("/onboarding", onboardingRoutes);
 
 export default router;

@@ -34,6 +34,38 @@ const emergencyContactSchema = new Schema(
     { _id: false }
 );
 
+const tourProgressEntrySchema = new Schema(
+    {
+        workspaceId: { type: String, required: true, trim: true },
+        tourId: { type: String, required: true, trim: true, maxlength: 100 },
+        version: { type: Number, default: 1, min: 1 },
+        status: {
+            type: String,
+            enum: ["not_started", "in_progress", "completed", "skipped"],
+            default: "not_started",
+        },
+        currentStep: { type: Number, default: 0, min: 0 },
+        completedAt: { type: Date, default: null },
+        updatedAt: { type: Date, default: Date.now },
+    },
+    { _id: false }
+);
+
+const workspaceOnboardingPrefSchema = new Schema(
+    {
+        workspaceId: { type: String, required: true, trim: true },
+        welcomeStatus: {
+            type: String,
+            enum: ["pending", "started", "skipped", "completed"],
+            default: "pending",
+        },
+        welcomeUpdatedAt: { type: Date, default: null },
+        checklistDismissed: { type: Boolean, default: false },
+        checklistDismissedAt: { type: Date, default: null },
+    },
+    { _id: false }
+);
+
 const userSchema = new Schema(
     {
         fullName: {
@@ -170,6 +202,16 @@ const userSchema = new Schema(
             privacyVersion: { type: String, default: "1.0" },
             acceptedAt: { type: Date, default: null },
             ipAddress: { type: String, default: "" },
+        },
+        onboarding: {
+            workspacePrefs: {
+                type: [workspaceOnboardingPrefSchema],
+                default: () => [],
+            },
+            tours: {
+                type: [tourProgressEntrySchema],
+                default: () => [],
+            },
         },
     },
     { timestamps: true }
