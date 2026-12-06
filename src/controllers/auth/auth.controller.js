@@ -121,6 +121,7 @@ async function enrichUserWithWorkspace(user) {
                 verificationStatus: ws.verificationStatus || "approved",
                 rejectionReason: ws.rejectionReason || "",
                 verifiedAt: ws.verifiedAt || null,
+                verificationAutoApproveAt: ws.verificationAutoApproveAt || null,
                 accessRevoked: Boolean(ws.accessRevoked),
                 accessRevokedAt: ws.accessRevokedAt || null,
                 accessRevokedReason: ws.accessRevokedReason || "",

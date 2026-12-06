@@ -285,6 +285,15 @@ const workspaceSchema = new Schema(
             type: Date,
             default: null,
         },
+        verificationAutoApproveAt: {
+            type: Date,
+            default: null,
+            index: true,
+        },
+        autoApprovedAt: {
+            type: Date,
+            default: null,
+        },
         verifiedBy: {
             type: Schema.Types.ObjectId,
             ref: "SuperAdmin",
@@ -456,6 +465,7 @@ workspaceSchema.methods.toSafeJSON = function () {
         verificationStatus: this.verificationStatus || "approved",
         rejectionReason: this.rejectionReason || "",
         verifiedAt: this.verifiedAt || null,
+        verificationAutoApproveAt: this.verificationAutoApproveAt || null,
         accessRevoked: Boolean(this.accessRevoked),
         accessRevokedAt: this.accessRevokedAt || null,
         accessRevokedReason: this.accessRevokedReason || "",

@@ -22,6 +22,7 @@ import {
     superAdminListContactsController,
     superAdminUpdateContactController,
 } from "../../controllers/public/contactInquiry.controller.js";
+import { superAdminTrafficViewsController } from "../../controllers/analytics/siteTraffic.controller.js";
 import superAdminObservabilityRoutes from "./superAdminObservability.routes.js";
 import { requireSuperAdminAuth } from "../../middleware/superAdmin/superAdmin.middleware.js";
 import { superAdminLoginLimiter } from "../../middleware/rateLimit/rateLimit.middleware.js";
@@ -64,6 +65,11 @@ router.patch("/feedbacks/:id", requireSuperAdminAuth, superAdminUpdateFeedbackCo
 // Audit Logs
 // -------------------------------------------------------------------
 router.get("/audit-logs", requireSuperAdminAuth, getAuditLogsController);
+
+// -------------------------------------------------------------------
+// Proprietary Page Views & Live Visitors Analytics
+// -------------------------------------------------------------------
+router.get("/analytics/views", requireSuperAdminAuth, superAdminTrafficViewsController);
 
 // -------------------------------------------------------------------
 // Proprietary Observability, APM, Error Tracking & AI Intelligence

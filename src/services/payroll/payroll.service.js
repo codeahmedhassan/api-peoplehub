@@ -468,7 +468,7 @@ export async function createComponent(workspaceId, data) {
         const count = await SalaryComponent.countDocuments({ workspace: workspaceId });
         if (count >= planConfig.maxSalaryComponents) {
             throw ApiError.forbidden(
-                `${planConfig.planName} is limited to a maximum of ${planConfig.maxSalaryComponents} salary components. Upgrade to Paid Pro ($49/mo) for unlimited salary components.`,
+                `${planConfig.planName} is limited to a maximum of ${planConfig.maxSalaryComponents} salary components. Upgrade to Paid Pro (PKR 13,499/mo) for unlimited salary components.`,
                 "PLAN_UPGRADE_REQUIRED"
             );
         }
@@ -2297,15 +2297,17 @@ export async function exportPayrollData(workspaceId, query = {}) {
     if (!workspace) throw ApiError.notFound("Workspace not found");
 
     const wsCurrency = (workspace.currency || "PKR").toUpperCase();
-    const isFreePlan = resolvePlanConfig(workspace.subscription || workspace.plan).isFree;
+    const planConfig = resolvePlanConfig(workspace.subscription || workspace.plan);
     const month = String(query.month || new Date().toISOString().slice(0, 7)).trim();
     const reportType = String(query.reportType || "register").trim().toLowerCase();
     const payFrequency = String(query.payFrequency || "All").trim();
     const format = String(query.format || "csv").trim().toLowerCase();
-    const source = String(query.source || "reports").trim().toLowerCase();
 
-    if (source === "reports" && isFreePlan && ["tax", "social_security", "pf", "bank"].includes(reportType)) {
-        throw ApiError.forbidden("Upgrade to a Paid Plan to export statutory schedules and bank advice.");
+    if (!planConfig.features.advancedReports && ["tax", "social_security", "pf", "bank"].includes(reportType)) {
+        throw ApiError.forbidden(
+            "Tax, EOBI, PF & Bank Advice Reports are available starting on the Growth Plan (PKR 5,499/mo). Starter Free includes Multi-Currency Payroll, Payslips & Loans.",
+            "PLAN_UPGRADE_REQUIRED"
+        );
     }
 
     let rawRecords = [];

@@ -405,6 +405,8 @@ function buildBillingSummary(workspace, planCfg) {
 
     return {
         paymentStatus,
+        currency: planCfg?.currency || "PKR",
+        monthlyPricePkr: planCfg?.monthlyPricePkr || 0,
         monthlyPriceUsd: planCfg?.monthlyPriceUsd || 0,
         firstFollowUpSentAt: firstSentAt,
         secondFollowUpSentAt: secondSentAt,
@@ -484,6 +486,8 @@ export async function getSuperAdminWorkspaces({ status, search, page = 1, limit 
                     plan: planCfg.plan,
                     planName: planCfg.planName,
                     isPaid: planCfg.isPaid,
+                    currency: planCfg.currency || "PKR",
+                    monthlyPricePkr: planCfg.monthlyPricePkr,
                     monthlyPriceUsd: planCfg.monthlyPriceUsd,
                     storageLimitBytes: planCfg.storageLimitBytes,
                     maxEmployees: planCfg.maxEmployees,
@@ -734,7 +738,7 @@ export async function sendWorkspacePaymentFollowUp({ workspaceId, step, superAdm
     const safeCompany = escapeHtml(workspace.companyName || "your organization");
     const safeOwner = escapeHtml(workspace.owner?.fullName || "Administrator");
     const safePlan = escapeHtml(planCfg.planName);
-    const priceLabel = `$${planCfg.monthlyPriceUsd}/month`;
+    const priceLabel = `PKR ${(planCfg.monthlyPricePkr || 0).toLocaleString()}/month`;
     const isSecond = parsedStep === 2;
 
     const subject = isSecond

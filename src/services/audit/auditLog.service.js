@@ -83,7 +83,7 @@ export async function getWorkspaceAuditLogs(userId, query = {}) {
     const planConfig = resolvePlanConfig(workspace.subscription);
     if (!planConfig.features.auditLogs) {
         throw ApiError.forbidden(
-            "Audit Logs are available on the Paid Pro ($49/mo) and Business Scale ($119/mo) plans. Please upgrade your plan to view audit logs.",
+            "Audit Logs are available on the Paid Pro (PKR 13,499/mo) and Business Scale (PKR 32,999/mo) plans. Please upgrade your plan to view audit logs.",
             "PLAN_UPGRADE_REQUIRED"
         );
     }

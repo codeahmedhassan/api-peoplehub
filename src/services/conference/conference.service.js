@@ -296,7 +296,14 @@ export async function createConference(userId, body = {}) {
     }
 
     const totalExpected = 1 + invitedUserIds.length;
-    await assertVideoConferencingAllowed(workspace._id, body.allowAllWorkspace ? 1 : totalExpected);
+    const planConfig = await assertVideoConferencingAllowed(workspace._id, body.allowAllWorkspace ? 1 : totalExpected);
+
+    if (body.allowParticipantRecording && !planConfig.features.meetingRecording) {
+        throw ApiError.forbidden(
+            "Encrypted Cloud Meeting Recording is available exclusively on the Paid Pro (PKR 13,499/mo) and Business Scale (PKR 32,999/mo) plans.",
+            "PLAN_UPGRADE_REQUIRED"
+        );
+    }
 
     const isScheduled = Boolean(body.scheduledFor);
     const title = String(body.title || "").trim() ||
@@ -320,7 +327,9 @@ export async function createConference(userId, body = {}) {
             muteOnEntry: Boolean(body.muteOnEntry),
             allowScreenShare: body.allowScreenShare !== false,
             allowInCallChat: body.allowInCallChat !== false,
-            allowParticipantRecording: Boolean(body.allowParticipantRecording),
+            allowParticipantRecording: planConfig.features.meetingRecording
+                ? Boolean(body.allowParticipantRecording)
+                : false,
         },
     });
 
@@ -422,6 +431,15 @@ export async function updateConferenceSettings(userId, roomCode, settingsPatch =
     }
 
     if (typeof settingsPatch.allowParticipantRecording === "boolean") {
+        if (settingsPatch.allowParticipantRecording) {
+            const planCfg = resolvePlanConfig(workspace.subscription);
+            if (!planCfg.features.meetingRecording) {
+                throw ApiError.forbidden(
+                    "Encrypted Cloud Meeting Recording is available exclusively on the Paid Pro (PKR 13,499/mo) and Business Scale (PKR 32,999/mo) plans.",
+                    "PLAN_UPGRADE_REQUIRED"
+                );
+            }
+        }
         conf.settings.allowParticipantRecording = settingsPatch.allowParticipantRecording;
     }
     if (typeof settingsPatch.muteOnEntry === "boolean") {

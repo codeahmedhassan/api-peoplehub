@@ -11,6 +11,7 @@ import { connectDB } from "./config/db.js";
 import { verifyMailer } from "./config/mailer.js";
 import { notFound, errorHandler } from "./middleware/error/error.middleware.js";
 import { startAttendanceRollupJob } from "./jobs/attendance-rollup.job.js";
+import { startWorkspaceAutoApproveJob } from "./jobs/workspace-auto-approve.job.js";
 import { requestTraceMiddleware } from "./middleware/observability/requestTrace.middleware.js";
 import { jsonCompressionMiddleware } from "./middleware/performance/compression.middleware.js";
 import { initOpenTelemetry } from "./observability/otel.js";
@@ -142,6 +143,7 @@ app.use(errorHandler);
     verifyMailer().catch(() => {});
     startBackgroundQueueWorker();
     startAttendanceRollupJob();
+    startWorkspaceAutoApproveJob();
     enqueueJob("storage_sync").catch(() => {});
     const server = app.listen(env.port, () => {
         console.log(`API running at port ${env.port} (${env.nodeEnv})`);

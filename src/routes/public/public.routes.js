@@ -8,7 +8,12 @@ import { sendMail } from "../../config/mailer.js";
 import { escapeHtml } from "../../utils/security.js";
 import { verifyTurnstileToken } from "../../utils/turnstile.js";
 import { ContactInquiry } from "../../model/public/contactInquiry.model.js";
-import { SuperAdmin } from "../../model/superAdmin/superAdmin.model.js";
+import { resolveSuperAdminOwnerEmail } from "../../services/superAdmin/superAdminNotify.service.js";
+import {
+    trafficEventSchema,
+    trackPageViewController,
+    trackHeartbeatController,
+} from "../../controllers/analytics/siteTraffic.controller.js";
 
 const router = Router();
 
@@ -20,6 +25,17 @@ const publicFormLimiter = rateLimit({
     message: {
         success: false,
         message: "Too many submissions from this connection. Please wait a few minutes.",
+    },
+});
+
+const trafficTrackerLimiter = rateLimit({
+    windowMs: 60 * 1000,
+    max: 300,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: {
+        success: false,
+        message: "Too many telemetry events.",
     },
 });
 
@@ -44,27 +60,8 @@ const dpaRequestSchema = Joi.object({
 });
 
 /**
- * Resolves the Super Admin owner inbox so inquiry notifications never route back
- * to the SMTP sender address by mistake.
+ * Contact inquiries are persisted and emailed to the resolved Super Admin owner.
  */
-async function resolveSuperAdminOwnerEmail() {
-    const explicitOwner = String(
-        process.env.SUPER_ADMIN_OWNER_EMAIL || process.env.SUPER_ADMIN_EMAIL || ""
-    ).trim();
-    if (explicitOwner) return explicitOwner;
-
-    try {
-        const owner = await SuperAdmin.findOne({ role: "superadmin", status: "active" })
-            .sort({ createdAt: 1 })
-            .select("email")
-            .lean();
-        if (owner?.email) return owner.email;
-    } catch {
-        // Fallback safely below
-    }
-
-    return "corpilance.org@gmail.com";
-}
 
 router.post(
     "/contact",
@@ -182,6 +179,20 @@ router.post(
 
         return res.status(200).json(new ApiResponse(200, { received: true }, "DPA request submitted successfully."));
     })
+);
+
+router.post(
+    "/analytics/pageview",
+    trafficTrackerLimiter,
+    validate(trafficEventSchema),
+    trackPageViewController
+);
+
+router.post(
+    "/analytics/heartbeat",
+    trafficTrackerLimiter,
+    validate(trafficEventSchema),
+    trackHeartbeatController
 );
 
 export default router;

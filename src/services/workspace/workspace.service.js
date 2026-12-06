@@ -4,8 +4,14 @@ import { User } from "../../model/auth/auth.model.js";
 import { Employee } from "../../model/employee/employee.model.js";
 import { ApiError } from "../../utils/ApiError.js";
 import { getOrSetRequestCache } from "../../utils/requestContext.js";
-import { getOrLoadTtl } from "../../utils/ttlCache.js";
+import { getOrLoadTtl, clearTtlByPrefixes } from "../../utils/ttlCache.js";
 import { calculateWorkspaceStorageBytes } from "./plan.service.js";
+import {
+    computeWorkspaceAutoApproveAt,
+    ensureWorkspaceAutoApproved,
+    getWorkspaceAutoApproveMinutes,
+} from "./verificationAutoApprove.service.js";
+import { notifySuperAdminPendingVerification } from "../superAdmin/superAdminNotify.service.js";
 
 export async function setupWorkspace(userId, payload) {
     const { company, teamSize, theme } = payload;
@@ -13,6 +19,9 @@ export async function setupWorkspace(userId, payload) {
     const user = await User.findById(userId);
     if (!user) throw ApiError.unauthorized("User no longer exists");
     if (!user.emailVerified) throw ApiError.forbidden("Email not verified");
+
+    const now = new Date();
+    const autoApproveAt = computeWorkspaceAutoApproveAt(now);
 
     const workspace = await Workspace.findOneAndUpdate(
         { owner: userId },
@@ -24,8 +33,10 @@ export async function setupWorkspace(userId, payload) {
                 timezone: company.timezone,
                 teamSize,
                 theme,
-                setupCompletedAt: new Date(),
+                setupCompletedAt: now,
                 verificationStatus: "pending",
+                verificationAutoApproveAt: autoApproveAt,
+                autoApprovedAt: null,
                 rejectionReason: "",
             },
         },
@@ -33,11 +44,19 @@ export async function setupWorkspace(userId, payload) {
     );
 
     if (!user.setupCompletedAt) {
-        user.setupCompletedAt = new Date();
+        user.setupCompletedAt = now;
         await user.save();
     }
 
+    clearTtlByPrefixes([`ws_ro:${userId.toString()}`, `ws_uid:${userId.toString()}`]);
+
     calculateWorkspaceStorageBytes(workspace._id).catch(() => {});
+    notifySuperAdminPendingVerification({
+        workspace,
+        owner: user,
+        autoApproveAt,
+        autoApproveMinutes: getWorkspaceAutoApproveMinutes(),
+    }).catch(() => {});
 
     return workspace;
 }
@@ -68,7 +87,8 @@ export async function getWorkspaceForUser(userId) {
         });
 
         if (!cachedWsId) return null;
-        return await Workspace.findById(cachedWsId);
+        const workspace = await Workspace.findById(cachedWsId);
+        return await ensureWorkspaceAutoApproved(workspace);
     });
 }
 
@@ -79,7 +99,7 @@ export async function getWorkspaceForUser(userId) {
 export async function getWorkspaceReadOnly(userId) {
     if (!userId) return null;
     const userIdStr = userId.toString();
-    return getOrSetRequestCache(`workspace_ro:${userIdStr}`, () =>
+    const ws = await getOrSetRequestCache(`workspace_ro:${userIdStr}`, () =>
         getOrLoadTtl(`ws_ro:${userIdStr}`, 20000, async () => {
             const wsId = await getOrLoadTtl(`ws_uid:${userIdStr}`, 60000, async () => {
                 const user = await User.findById(userIdStr).select("workspaceId email").lean();
@@ -103,6 +123,7 @@ export async function getWorkspaceReadOnly(userId) {
             return await Workspace.findById(wsId).lean();
         })
     );
+    return await ensureWorkspaceAutoApproved(ws);
 }
 
 export async function getWorkspaceOrThrowReadOnly(userId) {

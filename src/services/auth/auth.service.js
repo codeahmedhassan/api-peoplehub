@@ -19,6 +19,10 @@ import {
     verify2FAPendingToken,
 } from "../../utils/tokens.js";
 import { sendVerificationEmail, send2FACodeEmail, sendPasswordResetEmail } from "../email/email.service.js";
+import {
+    notifySuperAdminCustomerSignup,
+    notifySuperAdminCustomerLogin,
+} from "../superAdmin/superAdminNotify.service.js";
 import { parseUserAgent, parseClientIp, maskEmail, upsertActiveSession } from "../../utils/userAgent.js";
 
 // Dummy hash used to make failed logins constant-time.
@@ -58,6 +62,8 @@ export async function registerUser(payload) {
         console.error("Failed to send verification email:", err.message);
     });
 
+    notifySuperAdminCustomerSignup({ user, ipAddress: clientIp }).catch(() => {});
+
     const pendingToken = createSignupPendingToken(user);
     return { user, pendingToken };
 }
@@ -85,6 +91,8 @@ export async function verifyEmail(token) {
     const sessionId = crypto.randomUUID();
     const accessToken = createAccessToken(user, sessionId);
     const refreshToken = createRefreshToken(user, sessionId);
+
+    notifySuperAdminCustomerLogin({ user, method: "email_verification" }).catch(() => {});
 
     return { user, accessToken, refreshToken };
 }
@@ -261,6 +269,8 @@ export async function loginUser({ email, password, req = null, rememberMe = fals
 
     await user.save();
 
+    notifySuperAdminCustomerLogin({ user, ipAddress: ip, method: "password" }).catch(() => {});
+
     const accessToken = createAccessToken(user, sessionId);
     const refreshToken = createRefreshToken(user, sessionId, rememberMe);
 
@@ -326,6 +336,8 @@ export async function verifyTwoFactor({ token, code, req = null, rememberMe = fa
     });
 
     await user.save();
+
+    notifySuperAdminCustomerLogin({ user, ipAddress: ip, method: "2fa_otp" }).catch(() => {});
 
     const shouldRemember = rememberMe || Boolean(decoded.rememberMe);
     const accessToken = createAccessToken(user, sessionId);

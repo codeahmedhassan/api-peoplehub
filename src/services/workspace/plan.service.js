@@ -12,14 +12,16 @@ const GB = 1024 * MB;
 
 /**
  * Multi-tier profitability-guarded SaaS plan matrix.
- * Calibrated against AWS S3 ($0.025/GB storage + $0.1093/GB transfer out),
- * AWS EC2 t3.small (~$15.18/mo base + EBS), MongoDB Atlas Flex/M10 ($8-$65/mo),
- * and Paddle Merchant-of-Record transaction fees (5% + $0.50 per invoice).
+ * Calibrated against AWS S3, EC2, MongoDB Atlas, and direct local payment rails
+ * (Bank Transfer, Easypaisa, JazzCash).
  */
 export const PLAN_CONFIGS = {
     free: {
         plan: "free",
         planName: "Starter Free Plan",
+        currency: "PKR",
+        monthlyPricePkr: 0,
+        yearlyMonthlyPricePkr: 0,
         monthlyPriceUsd: 0,
         yearlyMonthlyPriceUsd: 0,
         isPaid: false,
@@ -44,6 +46,9 @@ export const PLAN_CONFIGS = {
     growth: {
         plan: "growth",
         planName: "Growth Plan",
+        currency: "PKR",
+        monthlyPricePkr: 5499,
+        yearlyMonthlyPricePkr: 4399,
         monthlyPriceUsd: 19,
         yearlyMonthlyPriceUsd: 15,
         isPaid: true,
@@ -61,13 +66,16 @@ export const PLAN_CONFIGS = {
             chatAttachments: true,
             groupChat: true,
             videoConferencing: true,
-            meetingRecording: false, // Reserved for Paid Pro ($49) and Business Scale ($119)
-            auditLogs: false, // Reserved for Paid Pro ($49) and Business Scale ($119)
+            meetingRecording: false, // Reserved for Paid Pro (PKR 13,499) and Business Scale (PKR 32,999)
+            auditLogs: false, // Reserved for Paid Pro (PKR 13,499) and Business Scale (PKR 32,999)
         },
     },
     pro: {
         plan: "pro",
         planName: "Paid Pro Plan",
+        currency: "PKR",
+        monthlyPricePkr: 13499,
+        yearlyMonthlyPricePkr: 10799,
         monthlyPriceUsd: 49,
         yearlyMonthlyPriceUsd: 39,
         isPaid: true,
@@ -92,6 +100,9 @@ export const PLAN_CONFIGS = {
     enterprise: {
         plan: "enterprise",
         planName: "Business Scale Plan",
+        currency: "PKR",
+        monthlyPricePkr: 32999,
+        yearlyMonthlyPricePkr: 26399,
         monthlyPriceUsd: 119,
         yearlyMonthlyPriceUsd: 95,
         isPaid: true,
@@ -343,6 +354,9 @@ export async function getWorkspacePlanUsage(workspaceId) {
     return {
         plan: config.plan,
         planName: config.planName,
+        currency: config.currency || "PKR",
+        monthlyPricePkr: config.monthlyPricePkr,
+        yearlyMonthlyPricePkr: config.yearlyMonthlyPricePkr,
         monthlyPriceUsd: config.monthlyPriceUsd,
         yearlyMonthlyPriceUsd: config.yearlyMonthlyPriceUsd,
         isPaid: config.isPaid,
@@ -614,7 +628,7 @@ export async function assertStorageQuota(workspaceId, incomingBytes = 0, files =
 }
 
 /**
- * Enforces Meeting Video Recording availability (Paid Pro $49 & Business Scale $119 only).
+ * Enforces Meeting Video Recording availability (Paid Pro PKR 13,499 & Business Scale PKR 32,999 only).
  */
 export async function assertMeetingRecordingAllowed(workspaceId) {
     const workspace = await Workspace.findById(workspaceId).select("subscription storageUsage").lean();
@@ -623,7 +637,7 @@ export async function assertMeetingRecordingAllowed(workspaceId) {
     const config = resolvePlanConfig(workspace.subscription);
     if (!config.features.meetingRecording) {
         throw ApiError.forbidden(
-            `Meeting video recording is available exclusively on the Paid Pro ($49/mo) and Business Scale ($119/mo) plans. Upgrade your workspace plan to record and archive meetings.`,
+            `Meeting video recording is available exclusively on the Paid Pro (PKR 13,499/mo) and Business Scale (PKR 32,999/mo) plans. Upgrade your workspace plan to record and archive meetings.`,
             "PLAN_UPGRADE_REQUIRED"
         );
     }
@@ -686,7 +700,7 @@ export async function assertGroupChatAllowed(workspaceId, memberCount = 2) {
     const config = resolvePlanConfig(workspace.subscription);
     if (!config.features.groupChat) {
         throw ApiError.forbidden(
-            `Group Chats are available starting on the Growth Plan ($19/mo, up to 15 members/group) and higher. Upgrade your workspace plan to create team group chats.`,
+            `Group Chats are available starting on the Growth Plan (PKR 5,499/mo, up to 15 members/group) and higher. Upgrade your workspace plan to create team group chats.`,
             "PLAN_UPGRADE_REQUIRED"
         );
     }
@@ -711,14 +725,14 @@ export async function assertVideoConferencingAllowed(workspaceId, targetParticip
     const config = resolvePlanConfig(workspace.subscription);
     if (!config.features.videoConferencing) {
         throw ApiError.forbidden(
-            `Video Conferencing is available starting on the Growth Plan ($19/mo, up to 5 concurrent participants), Paid Pro ($49/mo, up to 15), and Business Scale ($119/mo, up to 50). Upgrade to unlock HD video meetings.`,
+            `Video Conferencing is available starting on the Growth Plan (PKR 5,499/mo, up to 5 concurrent participants), Paid Pro (PKR 13,499/mo, up to 15), and Business Scale (PKR 32,999/mo, up to 50). Upgrade to unlock HD video meetings.`,
             "PLAN_UPGRADE_REQUIRED"
         );
     }
 
     if (targetParticipants > config.maxMeetingParticipants) {
         throw ApiError.forbidden(
-            `Your ${config.planName} supports up to ${config.maxMeetingParticipants} concurrent meeting participants. Upgrade to Paid Pro ($49/mo) or Business Scale ($119/mo) for larger conferences.`,
+            `Your ${config.planName} supports up to ${config.maxMeetingParticipants} concurrent meeting participants. Upgrade to Paid Pro (PKR 13,499/mo) or Business Scale (PKR 32,999/mo) for larger conferences.`,
             "MEETING_CAPACITY_REACHED"
         );
     }
