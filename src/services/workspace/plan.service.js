@@ -57,7 +57,7 @@ export const PLAN_CONFIGS = {
         maxDevices: 4,
         maxChatMembersPerUser: 15,
         maxGroupChatMembers: 15,
-        maxMeetingParticipants: 5,
+        maxMeetingParticipants: 4,
         maxFileSizeBytes: 10 * MB,
         maxSalaryComponents: 15,
         features: {
@@ -84,7 +84,7 @@ export const PLAN_CONFIGS = {
         maxDevices: 10,
         maxChatMembersPerUser: 100,
         maxGroupChatMembers: 50,
-        maxMeetingParticipants: 15,
+        maxMeetingParticipants: 6,
         maxFileSizeBytes: 15 * MB,
         maxSalaryComponents: null,
         features: {
@@ -111,7 +111,7 @@ export const PLAN_CONFIGS = {
         maxDevices: 30,
         maxChatMembersPerUser: 500,
         maxGroupChatMembers: 250,
-        maxMeetingParticipants: 50,
+        maxMeetingParticipants: 8,
         maxFileSizeBytes: 25 * MB,
         maxSalaryComponents: null,
         features: {
@@ -725,14 +725,14 @@ export async function assertVideoConferencingAllowed(workspaceId, targetParticip
     const config = resolvePlanConfig(workspace.subscription);
     if (!config.features.videoConferencing) {
         throw ApiError.forbidden(
-            `Video Conferencing is available starting on the Growth Plan (PKR 5,499/mo, up to 5 concurrent participants), Paid Pro (PKR 13,499/mo, up to 15), and Business Scale (PKR 32,999/mo, up to 50). Upgrade to unlock HD video meetings.`,
+            `Video Conferencing is available starting on the Growth Plan (PKR 5,499/mo, up to 4 concurrent participants), Paid Pro (PKR 13,499/mo, up to 6), and Business Scale (PKR 32,999/mo, up to 8) via direct browser WebRTC. Upgrade to unlock team video meetings.`,
             "PLAN_UPGRADE_REQUIRED"
         );
     }
 
     if (targetParticipants > config.maxMeetingParticipants) {
         throw ApiError.forbidden(
-            `Your ${config.planName} supports up to ${config.maxMeetingParticipants} concurrent meeting participants. Upgrade to Paid Pro (PKR 13,499/mo) or Business Scale (PKR 32,999/mo) for larger conferences.`,
+            `Your ${config.planName} supports up to ${config.maxMeetingParticipants} concurrent WebRTC meeting participants. Upgrade to Paid Pro (PKR 13,499/mo, up to 6) or Business Scale (PKR 32,999/mo, up to 8) for larger team rooms.`,
             "MEETING_CAPACITY_REACHED"
         );
     }
